@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   project_id TEXT NOT NULL REFERENCES projects(id),
   person_id TEXT NOT NULL REFERENCES people(id),
   edit_code_hash TEXT NOT NULL,              -- short code, revocable
+  edit_code TEXT,                            -- shown to owner/admin for lost-code help (additive)
   submitted_at TEXT NOT NULL,                -- R-18 priority rank
   updated_at TEXT NOT NULL,
   UNIQUE (project_id, person_id)
@@ -158,3 +159,15 @@ CREATE TABLE IF NOT EXISTS app_assets (
   idx INTEGER PRIMARY KEY,
   chunk TEXT NOT NULL
 );
+
+-- Hot-path indexes (2026-12-17 scale pass; additive, safe on live data)
+CREATE INDEX IF NOT EXISTS idx_projects_room ON projects(room_id, month DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_project ON submissions(project_id);
+CREATE INDEX IF NOT EXISTS idx_people_room_excluded ON people(room_id, excluded);
+CREATE INDEX IF NOT EXISTS idx_addme_room_status ON add_me_requests(room_id, status);
+CREATE INDEX IF NOT EXISTS idx_approvals_room_status ON approvals(room_id, status);
+CREATE INDEX IF NOT EXISTS idx_exceptions_project ON exceptions(project_id);
+CREATE INDEX IF NOT EXISTS idx_exports_project ON export_jobs(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_assign_project_day ON assignments(project_id, day, shift);
+CREATE INDEX IF NOT EXISTS idx_pref_project_day ON preferences(project_id, day, shift);

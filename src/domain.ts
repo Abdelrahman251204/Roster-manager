@@ -3,6 +3,12 @@
 import type { Shift, DayEntry, Violation } from './rules.ts'
 export type { Shift, DayEntry, Violation }
 
+export interface ShiftDef {
+  code: string; name: string; start: string; end: string
+  quota: number; min: number; max: number
+  byWeekday?: Record<string, { min: number; max: number }>
+  color: string; restAfter: boolean
+}
 export interface RoomConfig {
   shiftTypes: Shift[]
   shiftHours: Record<Shift, { start: string; end: string }>
@@ -13,9 +19,119 @@ export interface RoomConfig {
   maxUnavailableDays: number
   disabledRules: string[]
   rotation: { departments: string[]; quotaPerPerson: Record<string, number> } | null
+  // Fully-custom layer (2026-12-17). `shifts` is the source of truth when
+  // present; shiftTypes/quotas/daily/shiftHours are kept in sync from it so
+  // builder/rules/xlsx keep working. Legacy configs are normalised on read.
+  shifts: ShiftDef[]
+  bands: { greenAbove: number; yellowMin: number; yellowMax: number }
+  intake: { closeDaysBefore: number; allowEdits: boolean }
+}
+export const SHIFT_COLORS = ['#2563eb', '#7c3aed', '#d97706', '#0b6e4f', '#db2777', '#0891b2', '#65a30d', '#9333ea']
+export const shiftName = (cfg: Partial<RoomConfig> | null | undefined, code: string) =>
+  cfg?.shifts?.find((s) => s.code === code)?.name ?? SHIFT_AR[code] ?? code
+export const shiftColor = (cfg: Partial<RoomConfig> | null | undefined, code: string) =>
+  cfg?.shifts?.find((s) => s.code === code)?.color ??
+  ({ L: '#2563eb', N: '#7c3aed', M: '#d97706' } as Record<string, string>)[code] ?? '#0b6e4f'
+export const restAfterShifts = (cfg: Partial<RoomConfig> | null | undefined): string[] =>
+  cfg?.shifts?.length ? cfg.shifts.filter((s) => s.restAfter).map((s) => s.code)
+    : (cfg?.shiftTypes?.includes('N') ? ['N'] : [])
+
+/** Canonicalise any stored/incoming config (legacy or custom) into RoomConfig. */
+export function normalizeConfig(input: any): RoomConfig {
+  const base = defaultConfig()
+  const raw = (input && typeof input === 'object') ? input : {}
+  let shifts: ShiftDef[] = []
+  if (Array.isArray(raw.shifts) && raw.shifts.length) {
+    shifts = raw.shifts.map((s: any, i: number) => ({
+      code: String(s.code ?? '').trim().toUpperCase().slice(0, 4) || `S${i + 1}`,
+      name: String(s.name ?? SHIFT_AR[String(s.code ?? '').toUpperCase()] ?? `شيفت ${i + 1}`).trim(),
+      start: /^\d{2}:\d{2}$/.test(s.start ?? '') ? s.start : '08:00',
+      end: /^\d{2}:\d{2}$/.test(s.end ?? '') ? s.end : '17:00',
+      quota: Math.max(0, Math.round(Number(s.quota) || 0)),
+      min: Math.max(0, Math.round(Number(s.min) || 0)),
+      max: Math.max(0, Math.round(Number(s.max) || 0)),
+      byWeekday: (s.byWeekday && typeof s.byWeekday === 'object') ? s.byWeekday : undefined,
+      color: /^#[0-9a-fA-F]{6}$/.test(s.color ?? '') ? s.color : SHIFT_COLORS[i % SHIFT_COLORS.length],
+      restAfter: !!s.restAfter,
+    }))
+  } else {
+    const types: string[] = Array.isArray(raw.shiftTypes) && raw.shiftTypes.length ? raw.shiftTypes : base.shiftTypes
+    shifts = types.map((code: string, i: number) => ({
+      code, name: raw.shiftNames?.[code] ?? SHIFT_AR[code] ?? code,
+      start: raw.shiftHours?.[code]?.start ?? base.shiftHours[code]?.start ?? '08:00',
+      end: raw.shiftHours?.[code]?.end ?? base.shiftHours[code]?.end ?? '17:00',
+      quota: raw.quotas?.[code] ?? base.quotas[code] ?? 0,
+      min: raw.daily?.[code]?.min ?? base.daily[code]?.min ?? 0,
+      max: raw.daily?.[code]?.max ?? base.daily[code]?.max ?? 999,
+      byWeekday: raw.daily?.[code]?.byWeekday,
+      color: raw.shiftColors?.[code] ?? SHIFT_COLORS[i % SHIFT_COLORS.length],
+      restAfter: code === 'N',
+    }))
+  }
+  const cfg: RoomConfig = {
+    ...base, ...raw, shifts,
+    shiftTypes: shifts.map((s) => s.code),
+    shiftHours: Object.fromEntries(shifts.map((s) => [s.code, { start: s.start, end: s.end }])),
+    quotas: Object.fromEntries(shifts.map((s) => [s.code, s.quota])),
+    daily: Object.fromEntries(shifts.map((s) => [s.code,
+      { min: s.min, max: s.max, ...(s.byWeekday ? { byWeekday: s.byWeekday } : {}) }])),
+    maxShiftsPer7Days: Number(raw.maxShiftsPer7Days ?? base.maxShiftsPer7Days),
+    maxConsecutiveDaysOff: Number(raw.maxConsecutiveDaysOff ?? base.maxConsecutiveDaysOff),
+    maxUnavailableDays: Number(raw.maxUnavailableDays ?? base.maxUnavailableDays),
+    disabledRules: Array.isArray(raw.disabledRules) ? raw.disabledRules : [],
+    rotation: raw.rotation ?? null,
+    bands: { ...base.bands, ...(raw.bands ?? {}) },
+    intake: { ...base.intake, ...(raw.intake ?? {}) },
+  }
+  return cfg
 }
 
-export const SHIFT_AR: Record<Shift, string> = { L: 'لونج', N: 'نايت', M: 'مورنينج' }
+/** Arabic validation errors for a custom config; [] = valid. Server-enforced. */
+export function validateConfig(input: any): string[] {
+  const cfg = normalizeConfig(input)
+  const errs: string[] = []
+  if (!cfg.shifts.length) errs.push('لازم شيفت واحد على الأقل.')
+  if (cfg.shifts.length > 8) errs.push('أقصى عدد شيفتات 8.')
+  const codes = new Set<string>(), names = new Set<string>()
+  for (const s of cfg.shifts) {
+    if (!/^[A-Z0-9]{1,4}$/.test(s.code)) errs.push(`كود الشيفت «${s.code}» لازم حروف/أرقام إنجليزي لحد 4.`)
+    if (codes.has(s.code)) errs.push(`كود الشيفت ${s.code} متكرر.`)
+    codes.add(s.code)
+    if (!s.name) errs.push(`الشيفت ${s.code} مالوش اسم.`)
+    if (names.has(s.name)) errs.push(`اسم الشيفت «${s.name}» متكرر.`)
+    names.add(s.name)
+    if (s.quota > 31) errs.push(`حصة ${s.name} أكبر من أيام الشهر.`)
+    if (s.min > s.max) errs.push(`تغطية ${s.name}: الحد الأدنى أكبر من الحد الأقصى.`)
+    if (s.max > 500) errs.push(`تغطية ${s.name} كبيرة زيادة.`)
+    for (const [wd, r] of Object.entries(s.byWeekday ?? {}))
+      if (r.min > r.max) errs.push(`تغطية ${s.name} يوم ${WEEKDAYS_AR[Number(wd)] ?? wd}: الأدنى أكبر من الأقصى.`)
+  }
+  const totalQuota = cfg.shifts.reduce((a, s) => a + s.quota, 0)
+  if (totalQuota === 0) errs.push('حصص الشيفتات كلها صفر — محدش هيتوزع.')
+  if (!(cfg.maxShiftsPer7Days >= 1 && cfg.maxShiftsPer7Days <= 7)) errs.push('أقصى شيفتات في 7 أيام لازم من 1 لـ 7.')
+  if (!(cfg.maxUnavailableDays >= 0 && cfg.maxUnavailableDays <= 31)) errs.push('أقصى أيام مش متاح لازم من 0 لـ 31.')
+  if (!(cfg.maxConsecutiveDaysOff >= 0 && cfg.maxConsecutiveDaysOff <= 31)) errs.push('حد الأيام الفاضية ورا بعض لازم من 0 لـ 31.')
+  const b = cfg.bands
+  if (!(b.yellowMin >= 0 && b.yellowMin <= b.yellowMax && b.yellowMax <= 100 && b.greenAbove >= 0 && b.greenAbove <= 100))
+    errs.push('نطاقات نسبة التحقيق مش منطقية (راجع الأصفر والأخضر).')
+  if (!(cfg.intake.closeDaysBefore >= 0 && cfg.intake.closeDaysBefore <= 60))
+    errs.push('قفل التسجيل قبل الشهر لازم من 0 لـ 60 يوم.')
+  if (cfg.rotation) {
+    const depts = cfg.rotation.departments
+    if (!depts.length) errs.push('الروتيشن شغال بس مفيش أقسام.')
+    if (new Set(depts).size !== depts.length) errs.push('فيه قسم متكرر في الروتيشن.')
+    for (const d of depts) {
+      if (!String(d).trim()) errs.push('فيه قسم من غير اسم.')
+      const q = cfg.rotation.quotaPerPerson[d] ?? 0
+      if (q < 0 || q > 31) errs.push(`حصة قسم ${d} لازم من 0 لـ 31.`)
+    }
+    if (depts.reduce((a, d) => a + (cfg.rotation!.quotaPerPerson[d] ?? 0), 0) === 0)
+      errs.push('حصص الأقسام كلها صفر.')
+  }
+  return errs
+}
+
+export const SHIFT_AR: Record<string, string> = { L: 'لونج', N: 'نايت', M: 'مورنينج' }
 export const MONTHS_AR = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر']
 export const WEEKDAYS_AR = ['الأحد','الاتنين','التلات','الأربع','الخميس','الجمعة','السبت']
 
@@ -30,6 +146,12 @@ export function defaultConfig(): RoomConfig {
     maxUnavailableDays: 3,
     disabledRules: [],
     rotation: null,
+    shifts: [
+      { code: 'L', name: 'لونج', start: '08:00', end: '17:00', quota: 10, min: 14, max: 17, color: '#2563eb', restAfter: false },
+      { code: 'N', name: 'نايت', start: '20:00', end: '08:00', quota: 4, min: 5, max: 7, color: '#7c3aed', restAfter: true },
+    ],
+    bands: { greenAbove: 90, yellowMin: 70, yellowMax: 80 },
+    intake: { closeDaysBefore: 3, allowEdits: true },
   }
 }
 
@@ -75,13 +197,13 @@ export function coverage(assignments: AssignCell[], cfg: RoomConfig, month: stri
 }
 
 export interface Fulfilment { personId: string; requested: number; matched: number; pct: number | null; band: 'green' | 'yellow' | 'white' | 'none' }
-export function bandOf(pct: number | null): Fulfilment['band'] {
+export function bandOf(pct: number | null, bands = { greenAbove: 90, yellowMin: 70, yellowMax: 80 }): Fulfilment['band'] {
   if (pct == null) return 'none'
-  if (pct > 90) return 'green'
-  if (pct >= 70 && pct <= 80) return 'yellow'
-  return 'white' // exactly as PRD §7.2: 80-90 and below 70 are white
+  if (pct > bands.greenAbove) return 'green'
+  if (pct >= bands.yellowMin && pct <= bands.yellowMax) return 'yellow'
+  return 'white' // PRD §7.2 default: 80-90 and below 70 are white (now configurable)
 }
-export function fulfilment(people: Person[], prefs: PrefCell[], assignments: AssignCell[], submittedIds: Set<string>): Fulfilment[] {
+export function fulfilment(people: Person[], prefs: PrefCell[], assignments: AssignCell[], submittedIds: Set<string>, bands?: RoomConfig['bands']): Fulfilment[] {
   const aMap = new Map(assignments.map((a) => [`${a.personId}|${a.day}`, a.shift]))
   return people.map((p) => {
     const mine = prefs.filter((x) => x.personId === p.id && x.shift && !x.unavailable)
@@ -89,7 +211,7 @@ export function fulfilment(people: Person[], prefs: PrefCell[], assignments: Ass
       return { personId: p.id, requested: mine.length, matched: 0, pct: null, band: 'none' as const }
     const matched = mine.filter((x) => aMap.get(`${p.id}|${x.day}`) === x.shift).length
     const pct = Math.round((matched / mine.length) * 1000) / 10
-    return { personId: p.id, requested: mine.length, matched, pct, band: bandOf(pct) }
+    return { personId: p.id, requested: mine.length, matched, pct, band: bandOf(pct, bands) }
   })
 }
 
@@ -108,12 +230,12 @@ export function feasibility(peopleCount: number, cfg: RoomConfig, month: string)
     const r0 = dailyRange(cfg, month, 1, sh)
     if (supply < minSum) {
       ok = false
-      lines.push(`ال${SHIFT_AR[sh]}: ${supply} شيفت ÷ ${dim} يوم = ${perDay.toFixed(1)} في اليوم، وإنت طالب ${r0.min} على الأقل، يعني مستحيل. اختار: يا الحد الأدنى لل${SHIFT_AR[sh]} يقل، يا ال${SHIFT_AR[sh]} لكل شخص يزيد، يا الشهر يبقى فيه ناس أكتر.`)
+      lines.push(`ال${shiftName(cfg, sh)}: ${supply} شيفت ÷ ${dim} يوم = ${perDay.toFixed(1)} في اليوم، وإنت طالب ${r0.min} على الأقل، يعني مستحيل. اختار: يا الحد الأدنى لل${shiftName(cfg, sh)} يقل، يا ال${shiftName(cfg, sh)} لكل شخص يزيد، يا الشهر يبقى فيه ناس أكتر.`)
     } else if (supply > maxSum) {
       ok = false
-      lines.push(`ال${SHIFT_AR[sh]}: ${supply} شيفت ÷ ${dim} يوم = ${perDay.toFixed(1)} في اليوم، والحد الأقصى ${r0.max}، يعني مستحيل. اختار: يا الحد الأقصى لل${SHIFT_AR[sh]} يزيد، يا ال${SHIFT_AR[sh]} لكل شخص يقل، يا الشهر يبقى فيه ناس أقل.`)
+      lines.push(`ال${shiftName(cfg, sh)}: ${supply} شيفت ÷ ${dim} يوم = ${perDay.toFixed(1)} في اليوم، والحد الأقصى ${r0.max}، يعني مستحيل. اختار: يا الحد الأقصى لل${shiftName(cfg, sh)} يزيد، يا ال${shiftName(cfg, sh)} لكل شخص يقل، يا الشهر يبقى فيه ناس أقل.`)
     } else {
-      lines.push(`ال${SHIFT_AR[sh]} ${r0.min}–${r0.max} متسق مع ${perDay.toFixed(1)} في اليوم، بس ده معناه أيام عند الحد الأقصى وأيام عند الحد الأدنى، وناس كتير هتنزل تحت 90% تحقيق.`)
+      lines.push(`ال${shiftName(cfg, sh)} ${r0.min}–${r0.max} متسق مع ${perDay.toFixed(1)} في اليوم، بس ده معناه أيام عند الحد الأقصى وأيام عند الحد الأدنى، وناس كتير هتنزل تحت 90% تحقيق.`)
     }
   }
   return { ok, lines }

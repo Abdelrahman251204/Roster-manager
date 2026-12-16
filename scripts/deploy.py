@@ -67,9 +67,40 @@ async () => {
             print(r.stderr[:1000], file=sys.stderr)
             return r.returncode
     worker = worker.replace("__HTML_GZ_B64__", "")
+    # Worker bundle also staged in D1 chunks: bundle alone now exceeds the
+    # deploy CLI single-argument limit. The execute script below reads the
+    # chunks back through the Cloudflare API and PUTs the reassembled code.
+    wchunks = [worker[i:i + 40000] for i in range(0, len(worker), 40000)]
+    for i, chunk in enumerate(wchunks):
+        code_i = """
+async () => {
+  const chunk = %s;
+  const q = async (sql, params) => cloudflare.request({ method: "POST",
+    path: `/accounts/${accountId}/d1/database/%s/query`, body: { sql, params } });
+  await q("CREATE TABLE IF NOT EXISTS worker_assets (idx INTEGER PRIMARY KEY, chunk TEXT NOT NULL)", []);
+  %s
+  await q("INSERT INTO worker_assets (idx, chunk) VALUES (?, ?)", [%d, chunk]);
+  return { staged: %d };
+}
+""" % (json.dumps(chunk), D1_ID,
+       'await q("DELETE FROM worker_assets", []);' if i == 0 else '', i, i)
+        r = subprocess.run(["/opt/hatch/bin/cloudflare", "execute", "--arguments-json",
+                            json.dumps({"code": code_i})], capture_output=True, text=True)
+        print("worker chunk", i, r.stdout[:300])
+        if r.returncode != 0:
+            print(r.stderr[:1000], file=sys.stderr)
+            return r.returncode
     code = """
 async () => {
-  const workerCode = %s;
+  const q = async (sql, params) => cloudflare.request({ method: "POST",
+    path: `/accounts/${accountId}/d1/database/%s/query`, body: { sql, params } });
+  let workerCode = "";
+  for (let i = 0; ; i++) {
+    const r = await q("SELECT chunk FROM worker_assets WHERE idx = ?", [i]);
+    const rows = r.result && r.result[0] && r.result[0].results;
+    if (!rows || !rows.length) break;
+    workerCode += rows[0].chunk;
+  }
   const metadata = { main_module: "worker.js", compatibility_date: "2026-12-01", bindings: [
     { type: "plain_text", name: "SUPABASE_URL", text: "https://rxjpczmndjusadbwkhid.supabase.co" },
     { type: "d1", name: "DB", id: "%s" },
@@ -79,9 +110,10 @@ async () => {
   form.append("worker.js", new Blob([workerCode], { type: "application/javascript+module" }), "worker.js");
   const put = await cloudflare.request({ method: "PUT", path: `/accounts/${accountId}/workers/scripts/roster-manager`, body: form });
   const sub = await cloudflare.request({ method: "POST", path: `/accounts/${accountId}/workers/scripts/roster-manager/subdomain`, body: { enabled: true } });
-  return { put_success: put.success, script_id: put.result && put.result.id, subdomain_success: sub.success };
+  return { put_success: put.success, script_id: put.result && put.result.id,
+           subdomain_success: sub.success, worker_bytes: workerCode.length };
 }
-""" % (json.dumps(worker), D1_ID)
+""" % (D1_ID, D1_ID)
     p = subprocess.run(
         ["/opt/hatch/bin/cloudflare", "execute", "--arguments-json", json.dumps({"code": code})],
         capture_output=True, text=True)

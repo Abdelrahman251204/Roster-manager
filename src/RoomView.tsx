@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, copyText, download, token } from './api.ts'
+import { api, copyText, download, token, toast } from './api.ts'
+import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
+import { shareLink } from './App.tsx'
 import { statusAr } from './App.tsx'
 import {
-  SHIFT_AR, WEEKDAYS_AR, weekdayOf, daysInMonthOf, coverage, fulfilment,
+  WEEKDAYS_AR, weekdayOf, daysInMonthOf, coverage, normalizeConfig, shiftName, shiftColor,
 } from './domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from './domain.ts'
 import type { Shift } from './rules.ts'
 
 const TABS = [
-  ['dashboard', 'الداشبورد'], ['analytics', 'التحليلات'], ['people', 'الناس'],
-  ['rules', 'القواعد والإعدادات'], ['prefs', 'الرغبات'], ['builder', 'البناء'],
-  ['violations', 'مخالفات'], ['exports', 'تصدير واستيراد'], ['messages', 'الرسايل'], ['audit', 'سجل التعديلات'],
+  ['dashboard', 'الداشبورد', '🏠'], ['analytics', 'التحليلات', '📊'], ['people', 'الناس', '👥'],
+  ['rules', 'الإعدادات', '⚙️'], ['prefs', 'الرغبات', '✍️'], ['builder', 'البناء', '🧩'],
+  ['violations', 'مخالفات', '⚠️'], ['exports', 'تصدير', '📁'], ['messages', 'الرسايل', '💬'], ['audit', 'السجل', '🧾'],
 ] as const
 
-export default function RoomView({ roomId, account, back }: { roomId: string; account: any; back: () => void }) {
+export default function RoomView({ roomId, account, back, theme, toggleTheme }: { roomId: string; account: any; back: () => void; theme?: string; toggleTheme?: () => void }) {
   const [data, setData] = useState<any>(null)
   const [projectId, setProjectId] = useState<string>('')
   const [state, setState] = useState<any>(null)
@@ -21,6 +23,8 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [month, setMonth] = useState(() => {
+    const saved = localStorage.getItem('roster_month_' + roomId)
+    if (saved) return saved
     const d = new Date(); d.setMonth(d.getMonth() + 1)
     return d.toISOString().slice(0, 7)
   })
@@ -28,7 +32,10 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
   async function loadRoom() {
     const r = await api(`/api/rooms/${roomId}`)
     setData(r)
-    if (!projectId && r.projects.length) setProjectId(r.projects[0].id)
+    if (!projectId && r.projects.length) {
+      const saved = localStorage.getItem('roster_project_' + roomId)
+      setProjectId(r.projects.some((p: any) => p.id === saved) ? saved! : r.projects[0].id)
+    }
     return r
   }
   async function loadState(pid = projectId) {
@@ -37,11 +44,12 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
   }
   useEffect(() => { loadRoom().catch((e) => setError(e.message)) }, [])
   useEffect(() => { loadState().catch((e) => setError(e.message)) }, [projectId])
+  useEffect(() => { if (projectId) localStorage.setItem('roster_project_' + roomId, projectId) }, [projectId, roomId])
   const refresh = async () => { await loadRoom(); await loadState() }
   const act = async (fn: () => Promise<any>, okMsg?: string) => {
     setError(''); setNotice('')
-    try { const r = await fn(); if (okMsg || r?.message) setNotice(okMsg ?? r.message); await refresh(); return r }
-    catch (e: any) { setError(e.message); if (e.data?.violations) setNotice(e.data.violations.map((v: any) => `${v.code}: ${v.message}`).join('\n')); throw e }
+    try { const r = await fn(); if (okMsg || r?.message) { setNotice(okMsg ?? r.message); toast(okMsg ?? r.message) } await refresh(); return r }
+    catch (e: any) { setError(e.message); toast(e.message, 'err'); if (e.data?.violations) setNotice(e.data.violations.map((v: any) => `${v.code}: ${v.message}`).join('\n')); throw e }
   }
 
   if (!data) return <main className="wrap"><div className="card">{error || 'بنحمّل…'}</div></main>
@@ -53,16 +61,24 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
     <main className="wrap">
       <div className="row spread">
         <div>
-          <button className="btn small secondary" onClick={back}>← كل الغرف</button>
+          <div className="row"><button className="btn small secondary" onClick={back}>← كل الغرف</button>
+          {toggleTheme && <button className="icon-btn" onClick={toggleTheme} aria-label="الوضع الليلي">{theme === 'dark' ? '☀️' : '🌙'}</button>}</div>
           <h1 style={{ marginTop: 10 }}>{room.name}</h1>
-          <p className="sub">دورك: {data.role === 'owner' ? 'المالك' : data.role === 'admin' ? 'أدمن الغرفة' : 'مشاهد'} ·
-            لينك الغرفة للناس: <b dir="ltr">{shareUrl}</b>{' '}
-            <button className="btn small secondary" onClick={() => copyText(shareUrl)}>انسخ اللينك</button>{' '}
-            {write && <button className="btn small secondary" onClick={() => act(() => api(`/api/rooms/${roomId}/share/regenerate`, { body: {} }), 'اتعمل لينك جديد، القديم وقف.')}>لينك جديد</button>}{' '}
+          <p className="sub">دورك: {data.role === 'owner' ? 'المالك' : data.role === 'admin' ? 'أدمن الغرفة' : 'مشاهد'}
+            {room.shareState !== 'open' && <> · <b style={{ color: 'var(--warn)' }}>اللينك مقفول</b></>}</p>
+          <div className="share-box">
+            <code dir="ltr">{shareUrl}</code>
+            <button className="btn small" onClick={() => shareLink(shareUrl, room.name)}>شارك في واتساب</button>
+            <button className="btn small secondary" onClick={() => copyText(shareUrl)}>انسخ</button>
+            {write && <button className="btn small secondary" onClick={() => {
+              if (confirm('لينك جديد هيوقف القديم فورًا. متأكد؟'))
+                act(() => api(`/api/rooms/${roomId}/share/regenerate`, { body: {} }), 'اتعمل لينك جديد، القديم وقف.')
+            }}>لينك جديد</button>}
             {write && <button className="btn small secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`, {
-              method: 'PATCH', body: { shareState: room.shareState === 'open' ? 'closed' : 'open' } }))}>
+              method: 'PATCH', body: { shareState: room.shareState === 'open' ? 'closed' : 'open' } }),
+              room.shareState === 'open' ? 'اللينك اتقفل.' : 'اللينك اتفتح.')}>
               {room.shareState === 'open' ? 'اقفل اللينك' : 'افتح اللينك'}</button>}
-          </p>
+          </div>
         </div>
         <div>
           <label>الشهر (المشروع)</label>
@@ -72,7 +88,7 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
               {data.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name} — {statusAr(p.status)} v{p.version}</option>)}
             </select>
             {write && <>
-              <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} style={{ width: 170 }} />
+              <input type="month" value={month} onChange={(e) => { setMonth(e.target.value); localStorage.setItem('roster_month_' + roomId, e.target.value) }} style={{ width: 170 }} />
               <button className="btn small" onClick={() => act(async () => {
                 const r = await api(`/api/rooms/${roomId}/projects`, { body: { month } })
                 setProjectId(r.id); return r
@@ -108,18 +124,25 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
       )}
 
       <div className="tabs">
-        {TABS.map(([k, label]) => (
+        {TABS.map(([k, label, ic]) => (
           <button key={k} className={'tab' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>
-            {label}{k === 'violations' && state ? ` (${state.violations.length})` : ''}
+            {ic} {label}{k === 'violations' && state ? ` (${state.violations.length})` : ''}
           </button>
         ))}
       </div>
+      <nav className="bottomnav" aria-label="أقسام الغرفة">
+        {TABS.map(([k, label, ic]) => (
+          <button key={k} className={tab === k ? 'on' : ''} onClick={() => { setTab(k); scrollTo({ top: 0, behavior: 'smooth' }) }}>
+            <span className="ic">{ic}</span>{label}{k === 'violations' && state && state.violations.length ? ` (${state.violations.length})` : ''}
+          </button>
+        ))}
+      </nav>
 
       {!state && tab !== 'people' && tab !== 'rules' &&
         <div className="card">اعمل شهر جديد من فوق عشان التسجيل والبناء يشتغلوا.</div>}
-      {state && tab === 'dashboard' && <Dashboard state={state} write={write} act={act} setTab={setTab} />}
+      {state && tab === 'dashboard' && <Dashboard state={state} data={data} write={write} act={act} setTab={setTab} />}
       {state && tab === 'analytics' && <Analytics state={state} data={data} />}
-      {tab === 'people' && <People data={data} roomId={roomId} write={write} owner={data.role === 'owner'} act={act} />}
+      {tab === 'people' && <People data={data} state={state} roomId={roomId} write={write} owner={data.role === 'owner'} act={act} />}
       {tab === 'rules' && <Rules data={data} roomId={roomId} write={write} act={act} />}
       {state && tab === 'prefs' && <Prefs state={state} write={write} act={act} />}
       {state && tab === 'builder' && <Builder state={state} write={write} act={act} refresh={refresh} />}
@@ -131,42 +154,80 @@ export default function RoomView({ roomId, account, back }: { roomId: string; ac
   )
 }
 
-function Dashboard({ state, write, act, setTab }: any) {
+function Dashboard({ state, data, write, act, setTab }: any) {
   const people = state.people.filter((p: Person) => !p.excluded)
   const submitted = new Set(state.submissions.map((s: any) => s.personId))
   const cov = coverage(state.assignments, state.cfg, state.project.month)
   const out = cov.filter((c) => c.state !== 'in')
   const notSubmitted = people.filter((p: Person) => !submitted.has(p.id))
+  const pct = people.length ? Math.round(submitted.size / people.length * 100) : 0
+  const [closeAt, setCloseAt] = useState(String(state.project.intakeClosesAt ?? '').slice(0, 16))
+  const steps = [
+    { done: people.length > 0, label: `ناس الغرفة موجودين (${people.length} شخص)`, tab: 'people' },
+    { done: true, label: `شهر ${state.project.month} مفتوح — ${statusAr(state.project.status)}`, tab: 'dashboard' },
+    { done: submitted.size > 0, label: submitted.size ? `التسجيل شغال: ${submitted.size} من ${people.length} سجّل (${pct}%)` : 'ابعت لينك الغرفة في الجروب وخلي الناس تسجّل', tab: 'prefs' },
+    { done: state.assignments.length > 0, label: state.assignments.length ? `الروستر اتبنى (نسخة v${state.project.version})` : 'ابني الروستر من الرغبات', tab: 'builder' },
+    { done: state.project.status === 'published', label: state.project.status === 'published' ? 'الروستر منشور وكل واحد شايف أيامه' : 'راجع المخالفات وبعدين انشر', tab: 'violations' },
+    { done: false, label: 'ابعت لكل واحد رسالته جاهزة للنسخ', tab: 'messages' },
+  ]
   return (
     <>
       <div className="kpi">
         <div className="card"><b>{people.length}</b>شخص في الغرفة</div>
-        <div className="card"><b>{submitted.size}</b>سجّل رغبته ({people.length ? Math.round(submitted.size / people.length * 100) : 0}%)</div>
+        <div className="card"><b>{pct}%</b>سجّل رغبته ({submitted.size})</div>
         <div className="card"><b>{state.violations.length}</b>مخالفة</div>
         <div className="card"><b>{out.length}</b>يوم/شيفت بره النطاق</div>
         <div className="card"><b>v{state.project.version}</b>{statusAr(state.project.status)}</div>
       </div>
       <div className="card">
-        <h2>حالة الشهر</h2>
-        <p className="sub">التسجيل بيقفل: {String(state.project.intakeClosesAt ?? '—').replace('T', ' ').slice(0, 16)}</p>
+        <h2>خطة الشهر خطوة خطوة</h2>
+        <ul className="checklist">
+          {steps.map((s, i) => (
+            <li key={i} className={s.done ? 'done' : ''}>
+              <span className="st">{s.done ? '✓' : i + 1}</span>
+              <span className="grow">{s.label}</span>
+              {!s.done && <button className="btn small secondary" onClick={() => setTab(s.tab)}>يلا</button>}
+            </li>))}
+        </ul>
+        <div className="progress" style={{ marginTop: 14 }}><i style={{ width: pct + '%' }} /></div>
+        <p className="small">نسبة التسجيل لحد دلوقتي: {submitted.size} من {people.length} ({pct}%)</p>
+      </div>
+      <div className="card">
+        <h2>حالة الشهر والتسجيل</h2>
         <div className={'msg ' + (state.feasibility.ok ? 'ok' : 'err')}>{state.feasibility.lines.join('\n')}</div>
-        {write && <div className="row">
-          {state.project.status === 'intake_open' &&
-            <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'intake_closed' } }))}>اقفل التسجيل</button>}
-          {state.project.status === 'intake_closed' &&
-            <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'intake_open' } }))}>افتح التسجيل تاني</button>}
-          <button className="btn" onClick={() => setTab('builder')}>ابني الروستر</button>
-          {state.project.status !== 'published' &&
-            <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'published' } }), 'الروستر اتنشر، وكل واحد يقدر يشوف أيامه من اللينك.')}>انشر الروستر</button>}
-        </div>}
+        {write && <>
+          <label>التسجيل يقفل إمتى؟ (تقدر تغيّره أي وقت)</label>
+          <div className="row">
+            <input type="datetime-local" value={closeAt} style={{ maxWidth: 280 }}
+              onChange={(e) => setCloseAt(e.target.value)} />
+            <button className="btn secondary" onClick={() => act(() =>
+              api(`/api/projects/${state.project.id}/status`, { body: { status: state.project.status, intakeClosesAt: closeAt } }),
+              'معاد قفل التسجيل اتحدّث.')}>احفظ المعاد</button>
+          </div>
+          <div className="row" style={{ marginTop: 14 }}>
+            {state.project.status === 'intake_open' &&
+              <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'intake_closed' } }), 'التسجيل اتقفل.')}>اقفل التسجيل</button>}
+            {state.project.status === 'intake_closed' &&
+              <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'intake_open' } }), 'التسجيل اتفتح تاني.')}>افتح التسجيل تاني</button>}
+            <button className="btn" onClick={() => setTab('builder')}>ابني الروستر</button>
+            {state.project.status !== 'published' &&
+              <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'published' } }), 'الروستر اتنشر، وكل واحد يقدر يشوف أيامه من اللينك.')}>انشر الروستر</button>}
+          </div>
+        </>}
       </div>
       <div className="card">
         <h2>لسه ما سجّلش ({notSubmitted.length})</h2>
-        <p>{notSubmitted.map((p: Person) => p.fullName).join('، ') || 'الكل سجّل 🎉'}</p>
+        {notSubmitted.length
+          ? <>{notSubmitted.map((p: Person) => <span key={p.id} className="name-chip">{p.fullName}</span>)}
+              <div style={{ marginTop: 10 }}><button className="btn small secondary"
+                onClick={() => copyText(notSubmitted.map((p: Person) => p.fullName).join('\n'))}>
+                انسخ الأسماء عشان تذكّرهم</button></div></>
+          : <p>الكل سجّل 🎉</p>}
       </div>
     </>
   )
 }
+
 
 function Analytics({ state, data }: any) {
   const cov = coverage(state.assignments, state.cfg, state.project.month)
@@ -184,15 +245,15 @@ function Analytics({ state, data }: any) {
     <>
       <div className="kpi">
         <div className="card"><b>{overall != null ? overall + '%' : '—'}</b>نسبة التحقيق العامة</div>
-        <div className="card"><b>{bands.green}</b>فوق 90% (أخضر)</div>
-        <div className="card"><b>{bands.yellow}</b>70–80% (أصفر)</div>
+        <div className="card"><b>{bands.green}</b>فوق {state.cfg.bands.greenAbove}% (أخضر)</div>
+        <div className="card"><b>{bands.yellow}</b>{state.cfg.bands.yellowMin}–{state.cfg.bands.yellowMax}% (أصفر)</div>
         <div className="card"><b>{bands.white}</b>غير كده (أبيض)</div>
         <div className="card"><b>{state.exceptions.length}</b>استثناء في الشهر</div>
       </div>
       <div className="card">
         <h2>التغطية يوم بيوم</h2>
         {(state.cfg.shiftTypes as Shift[]).map((s) => (
-          <div key={s}><h3>{SHIFT_AR[s]}</h3><div className="covbar">
+          <div key={s}><h3>{shiftName(state.cfg, s)}</h3><div className="covbar">
             {cov.filter((c) => c.shift === s).map((c) => (
               <div key={c.day} className={'covday ' + (c.state === 'in' ? '' : c.state)} title={`${c.min}–${c.max}`}>
                 {c.day}<br /><b>{c.count}</b></div>
@@ -201,7 +262,11 @@ function Analytics({ state, data }: any) {
       </div>
       <div className="card">
         <h2>أكتر أيام مطلوبة في الرغبات</h2>
-        <p>{demand.map(([k, n]) => { const [d, s] = k.split('|'); return `يوم ${d} ${SHIFT_AR[s as Shift]} (${n})` }).join('، ') || 'لسه مفيش رغبات.'}</p>
+        {demand.length ? demand.map(([k, n]) => { const [d, s] = k.split('|')
+          return <div key={k} className="row" style={{ margin: '7px 0' }}>
+            <span style={{ minWidth: 150 }}>يوم {d} {shiftName(state.cfg, s)}</span>
+            <span className="bar grow"><i style={{ width: (n / demand[0][1] * 100) + '%', background: shiftColor(state.cfg, s) }} /></span>
+            <b>{n}</b></div> }) : <p>لسه مفيش رغبات.</p>}
         <h3>شهور الغرفة</h3>
         <p className="small">{data.projects.map((p: any) => `${p.month}: ${statusAr(p.status)} v${p.version}`).join(' · ')}</p>
       </div>
@@ -212,151 +277,144 @@ function Analytics({ state, data }: any) {
             const p = state.people.find((x: Person) => x.id === f.personId)
             return <tr key={f.personId}><td>{p?.fullName}</td><td>{f.requested}</td><td>{f.matched}</td>
               <td className={'band-' + f.band}>{f.pct != null ? f.pct + '%' : 'ما سجّلش'}</td>
-              <td style={{ minWidth: 120 }}><div className="bar"><i style={{ width: (f.pct ?? 0) + '%' }} /></div></td></tr>
+              <td style={{ minWidth: 120 }}><div className="bar"><i className={f.band} style={{ width: (f.pct ?? 0) + '%' }} /></div></td></tr>
           })}</tbody></table>
       </div>
     </>
   )
 }
 
-function People({ data, roomId, write, owner, act }: any) {
-  const [namesJson, setNamesJson] = useState('')
+function People({ data, state, roomId, write, owner, act }: any) {
+  const [names, setNames] = useState<Array<{ name: string; phone?: string }>>([])
   const [adminEmail, setAdminEmail] = useState('')
   const [adminRole, setAdminRole] = useState('admin')
+  const [q, setQ] = useState('')
+  const [showAll, setShowAll] = useState(false)
+  const [editing, setEditing] = useState<string | null>(null)
+  const [editForm, setEditForm] = useState({ fullName: '', phone: '' })
   const people: Person[] = data.people
+  const filtered = people.filter((p) => !q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim()))
+  const visible = showAll ? filtered : filtered.slice(0, 60)
   return (
     <>
-      <div className="card scrollx">
-        <h2>الناس ({people.length})</h2>
-        <table><thead><tr><th>الكود</th><th>الاسم بالثلاثي</th><th>الموبايل</th><th>محمي</th><th>زي (mirror)</th><th>مستبعد</th><th></th></tr></thead>
-          <tbody>{people.map((p) => (
+      <div className="card">
+        <div className="row spread"><h2>الناس ({people.length})</h2>
+          <input placeholder="دوّر باسم أو رقم…" value={q} style={{ maxWidth: 280 }}
+            onChange={(e) => setQ(e.target.value)} /></div>
+        <div className="scrollx"><table>
+          <thead><tr><th>الكود</th><th>الاسم بالثلاثي</th><th>الموبايل</th><th>محمي</th><th>زي (mirror)</th><th>مستبعد</th><th>كود التعديل</th><th></th></tr></thead>
+          <tbody>{visible.map((p) => (
             <tr key={p.id} style={p.excluded ? { opacity: .5 } : {}}>
-              <td>{p.code}</td><td><b>{p.fullName}</b></td><td dir="ltr">{p.phone ?? '—'}</td>
-              <td>{write ? <input type="checkbox" style={{ width: 'auto', minHeight: 0 }} checked={!!p.protected}
+              <td>{p.code}</td>
+              <td>{editing === p.id
+                ? <input value={editForm.fullName} style={{ minWidth: 170 }}
+                    onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })} />
+                : <b>{p.fullName}</b>}</td>
+              <td dir="ltr">{editing === p.id
+                ? <input value={editForm.phone} inputMode="tel" style={{ minWidth: 130 }}
+                    onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
+                : (p.phone ?? '—')}</td>
+              <td>{write ? <input type="checkbox" style={{ width: 22, height: 22, minHeight: 22 }} checked={!!p.protected}
                 onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { protected: e.target.checked } }))} />
                 : (p.protected ? 'أيوه' : 'لأ')}</td>
-              <td>{write ? <select value={p.mirrorOf ?? ''} style={{ width: 170, minHeight: 38 }}
+              <td>{write ? <select value={p.mirrorOf ?? ''} style={{ width: 170, minHeight: 44 }}
                 onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { mirrorOf: e.target.value || null } }))}>
                 <option value="">—</option>
                 {people.filter((x) => x.id !== p.id).map((x) => <option key={x.id} value={x.id}>{x.fullName}</option>)}
               </select> : (people.find((x) => x.id === p.mirrorOf)?.fullName ?? '—')}</td>
-              <td>{write ? <input type="checkbox" style={{ width: 'auto', minHeight: 0 }} checked={!!p.excluded}
+              <td>{write ? <input type="checkbox" style={{ width: 22, height: 22, minHeight: 22 }} checked={!!p.excluded}
                 onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { excluded: e.target.checked } }))} />
                 : (p.excluded ? 'أيوه' : 'لأ')}</td>
-              <td>{owner && <button className="btn small danger" onClick={() => {
-                if (confirm(`حذف ${p.fullName} نهائيًا من الغرفة؟`))
-                  act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'DELETE' }))
-              }}>حذف</button>}</td>
-            </tr>))}</tbody></table>
+              <td>{(() => {
+                const sub = state?.submissions?.find((s: any) => s.personId === p.id)
+                if (!state) return <span className="small">افتح شهر</span>
+                if (!sub) return <span className="small">لسه ما سجّلش</span>
+                return <span className="row" style={{ gap: 6 }}>
+                  <code dir="ltr">{sub.editCode ?? 'قديم — اعمل جديد'}</code>
+                  {write && <button className="btn small secondary" onClick={() => {
+                    if (confirm(`كود جديد لـ ${p.fullName}؟ الكود القديم هيوقف.`))
+                      act(() => api(`/api/projects/${state.project.id}/edit-code`, { body: { personId: p.id } }))
+                  }}>كود جديد</button>}
+                </span>
+              })()}</td>
+              <td><div className="row">
+                {write && editing !== p.id && <button className="btn small secondary" onClick={() => {
+                  setEditing(p.id); setEditForm({ fullName: p.fullName, phone: p.phone ?? '' })
+                }}>عدّل</button>}
+                {editing === p.id && <>
+                  <button className="btn small" disabled={!editForm.fullName.trim()} onClick={() => act(async () => {
+                    const r = await api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH',
+                      body: { fullName: editForm.fullName.trim(), phone: editForm.phone.trim() || null } })
+                    setEditing(null); return r
+                  }, 'بيانات الشخص اتعدّلت.')}>احفظ</button>
+                  <button className="btn small secondary" onClick={() => setEditing(null)}>إلغاء</button>
+                </>}
+                {owner && <button className="btn small danger" onClick={() => {
+                  if (confirm(`حذف ${p.fullName} نهائيًا من الغرفة؟ رغباته وتعييناته هتتمسح.`))
+                    act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'DELETE' }), 'الشخص اتحذف.')
+                }}>حذف</button>}
+              </div></td>
+            </tr>))}</tbody></table></div>
+        {!filtered.length && <div className="empty"><span className="big">🔍</span>مفيش حد مطابق للبحث ده.</div>}
+        {filtered.length > visible.length &&
+          <button className="btn secondary big" onClick={() => setShowAll(true)}>
+            ورّيني الكل ({filtered.length})</button>}
         <p className="small">المحمي: البناء ما يغيّرش رغبته أبدًا. المستبعد: ما يرجعش للروستر تلقائيًا.
           أرقام الموبايل ما بتطلعش في أي ملف بيتنشر.</p>
       </div>
       {write && <div className="card">
-        <h2>ضيف أسماء (JSON)</h2>
-        <textarea rows={4} dir="ltr" style={{ textAlign: 'left' }} value={namesJson}
-          onChange={(e) => setNamesJson(e.target.value)}
-          placeholder='[{"name":"الاسم بالثلاثي","phone":"01..."}] أو ["اسم","اسم"]' />
-        <button className="btn" style={{ marginTop: 10 }} onClick={() => act(async () => {
-          let names: unknown
-          try { names = JSON.parse(namesJson) } catch { throw new Error('JSON مش صالح.') }
-          const r = await api(`/api/rooms/${roomId}/people`, { body: { names } })
-          setNamesJson(''); return r
-        }, 'اتضافت الأسماء الجديدة (المكرر اتساب).')}>ضيف</button>
+        <h2>ضيف ناس</h2>
+        <NamesInput value={names} onChange={setNames} />
+        <button className="btn big" style={{ marginTop: 12 }} disabled={!names.length}
+          onClick={() => act(async () => {
+            const r = await api(`/api/rooms/${roomId}/people`, { body: { names } })
+            setNames([]); return r
+          }, 'اتضافت الأسماء الجديدة (المكرر اتساب زي ما هو).')}>
+          ضيف {names.length || ''} للغرفة</button>
       </div>}
       {owner && <div className="card">
         <h2>أدمن الغرفة والمشاهدين</h2>
         <p className="small">{data.admins.map((a: any) => `${a.name} (${a.email}) — ${a.role === 'admin' ? 'أدمن' : 'مشاهد'}`).join(' · ') || 'لسه مفيش حد غيرك.'}
           <br />الشخص يعمل حساب الأول بنفس الإيميل، وبعدين تضيفه هنا. أدمن الغرفة ما يشوفش أي غرفة تانية،
-          وتغيير القواعد أو النشر منه محتاج موافقتك.</p>
+          وتغيير الإعدادات أو النشر منه محتاج موافقتك.</p>
         <div className="row">
-          <input style={{ maxWidth: 280 }} placeholder="إيميل الحساب" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} />
+          <input style={{ maxWidth: 280 }} placeholder="إيميل الحساب" inputMode="email" value={adminEmail}
+            onChange={(e) => setAdminEmail(e.target.value)} />
           <select style={{ maxWidth: 160 }} value={adminRole} onChange={(e) => setAdminRole(e.target.value)}>
             <option value="admin">أدمن غرفة</option><option value="viewer">مشاهد</option>
           </select>
-          <button className="btn" onClick={() => act(() => api(`/api/rooms/${roomId}/admins`, { body: { email: adminEmail, role: adminRole } }), 'اتضاف.')}>ضيف</button>
+          <button className="btn" disabled={!adminEmail.trim()}
+            onClick={() => act(() => api(`/api/rooms/${roomId}/admins`, { body: { email: adminEmail, role: adminRole } }), 'اتضاف.')}>ضيف</button>
         </div>
       </div>}
     </>
   )
 }
 
-const RULE_CATALOG: Array<[string, string]> = [
-  ['R-01', 'مينفعش نايتين ورا بعض'], ['R-02', 'النايت بيقفل اليوم اللي بعده'],
-  ['R-03', 'حد اللونج لكل شخص'], ['R-04', 'حد النايت لكل شخص'],
-  ['R-05', 'أقصى شيفتات في أي 7 أيام'], ['R-06', 'تحذير: أيام فاضية كتير ورا بعض'],
-  ['R-08', 'مش متاح + شيفت في نفس اليوم'], ['R-09', 'شيفت مش مفعّل في الغرفة'],
-  ['R-10', 'يوم بره الشهر'], ['R-11', 'بعد قفل التسجيل'], ['R-12', 'نفس اليوم مرتين'],
-  ['R-13', 'يوم مليان (تحذير، ما بيمنعش)'], ['R-14', 'تسجيل فاضي'],
-  ['R-15', 'الاسم مش في الكشف'], ['R-16', 'اختلاف عن الـ mirror'],
-  ['R-17', 'حد أيام مش متاح'], ['R-18', 'الأولوية باللي سجّل الأول'],
-]
+
 function Rules({ data, roomId, write, act }: any) {
-  const [cfg, setCfg] = useState<RoomConfig>(data.room.config)
-  useEffect(() => setCfg(data.room.config), [data.room.config])
-  const num = (v: string) => (v === '' ? 0 : Number(v))
-  const setShift = (s: Shift, on: boolean) => setCfg({ ...cfg, shiftTypes: on ? [...cfg.shiftTypes, s] : cfg.shiftTypes.filter((x) => x !== s) })
+  const [cfg, setCfg] = useState<RoomConfig>(() => normalizeConfig(data.room.config))
+  const [name, setName] = useState(data.room.name)
+  useEffect(() => { setCfg(normalizeConfig(data.room.config)); setName(data.room.name) }, [data.room.config, data.room.name])
+  const dirty = JSON.stringify(cfg) !== JSON.stringify(normalizeConfig(data.room.config)) || name !== data.room.name
   return (
     <div className="card">
-      <h2>إعدادات وقواعد الغرفة</h2>
-      <p className="small">كل غرفة ليها قواعدها وحدودها؛ مفيش قواعد عامة بتتورث. التعديل بيطبق على الشهور
-        الجديدة، والشهر الحالي شغال على نسخة الإعدادات اللي اتفتح بيها.</p>
-      <h3>الشيفتات والمواعيد والحصص والتغطية اليومية</h3>
-      <div className="scrollx"><table>
-        <thead><tr><th>مفعّل</th><th>الشيفت</th><th>من</th><th>لـ</th><th>حصة الشخص</th><th>تغطية يومية: حد أدنى</th><th>حد أقصى</th></tr></thead>
-        <tbody>{(['L', 'N', 'M'] as Shift[]).map((s) => (
-          <tr key={s}>
-            <td><input type="checkbox" style={{ width: 'auto', minHeight: 0 }} checked={cfg.shiftTypes.includes(s)}
-              onChange={(e) => setShift(s, e.target.checked)} /></td>
-            <td><b>{SHIFT_AR[s]}</b></td>
-            <td><input type="time" style={{ width: 120 }} value={cfg.shiftHours[s].start}
-              onChange={(e) => setCfg({ ...cfg, shiftHours: { ...cfg.shiftHours, [s]: { ...cfg.shiftHours[s], start: e.target.value } } })} /></td>
-            <td><input type="time" style={{ width: 120 }} value={cfg.shiftHours[s].end}
-              onChange={(e) => setCfg({ ...cfg, shiftHours: { ...cfg.shiftHours, [s]: { ...cfg.shiftHours[s], end: e.target.value } } })} /></td>
-            <td><input type="number" style={{ width: 90 }} value={cfg.quotas[s] ?? 0}
-              onChange={(e) => setCfg({ ...cfg, quotas: { ...cfg.quotas, [s]: num(e.target.value) } })} /></td>
-            <td><input type="number" style={{ width: 90 }} value={cfg.daily[s]?.min ?? 0}
-              onChange={(e) => setCfg({ ...cfg, daily: { ...cfg.daily, [s]: { min: num(e.target.value), max: cfg.daily[s]?.max ?? 0 } } })} /></td>
-            <td><input type="number" style={{ width: 90 }} value={cfg.daily[s]?.max ?? 0}
-              onChange={(e) => setCfg({ ...cfg, daily: { ...cfg.daily, [s]: { min: cfg.daily[s]?.min ?? 0, max: num(e.target.value) } } })} /></td>
-          </tr>))}</tbody></table></div>
-      <div className="grid2">
-        <div><label>أقصى شيفتات في أي 7 أيام (R-05)</label>
-          <input type="number" value={cfg.maxShiftsPer7Days} onChange={(e) => setCfg({ ...cfg, maxShiftsPer7Days: num(e.target.value) })} /></div>
-        <div><label>أقصى أيام مش متاح (R-17)</label>
-          <input type="number" value={cfg.maxUnavailableDays} onChange={(e) => setCfg({ ...cfg, maxUnavailableDays: num(e.target.value) })} /></div>
-        <div><label>تحذير الأيام الفاضية ورا بعض (R-06)</label>
-          <input type="number" value={cfg.maxConsecutiveDaysOff} onChange={(e) => setCfg({ ...cfg, maxConsecutiveDaysOff: num(e.target.value) })} /></div>
-        <div><label>الروتيشن على الأقسام</label>
-          <select value={cfg.rotation ? 'on' : 'off'} onChange={(e) => setCfg({ ...cfg,
-            rotation: e.target.value === 'on'
-              ? { departments: ['باطنة خاصة', 'باطنة عامة', 'CCU'], quotaPerPerson: { 'باطنة خاصة': 4, 'باطنة عامة': 5, 'CCU': 5 } }
-              : null })}>
-            <option value="off">مش شغال</option><option value="on">شغال (خاصة 4 / عامة 5 / CCU 5)</option>
-          </select></div>
-      </div>
-      {cfg.rotation && <div className="row" style={{ marginTop: 10 }}>
-        {cfg.rotation.departments.map((d) => (
-          <span key={d} className="counter">{d}: <input type="number" style={{ width: 64, minHeight: 34, display: 'inline-block' }}
-            value={cfg.rotation!.quotaPerPerson[d] ?? 0}
-            onChange={(e) => setCfg({ ...cfg, rotation: { ...cfg.rotation!,
-              quotaPerPerson: { ...cfg.rotation!.quotaPerPerson, [d]: num(e.target.value) } } })} /></span>
-        ))}
+      <h2>إعدادات الغرفة — كلها custom</h2>
+      <div className="msg warn">تعديل الإعدادات بيطبق على <b>الشهور الجديدة</b> بس. الشهر الحالي شغال على
+        نسخة الإعدادات اللي اتفتح بيها، فمفيش حاجة هتتبهدل في تسجيل شغال.
+        {data.role === 'admin' && <> وتغيير الإعدادات منك محتاج موافقة المالك.</>}</div>
+      <label>اسم الغرفة</label>
+      <input value={name} onChange={(e) => setName(e.target.value)} disabled={!write} />
+      <ConfigEditor cfg={cfg} onChange={setCfg} />
+      {write && <div className="sticky-actions">
+        <button className="btn big" disabled={!dirty || !name.trim()}
+          onClick={() => act(() => api(`/api/rooms/${roomId}`, { method: 'PATCH', body: { config: cfg, name: name.trim() } }),
+            data.role === 'admin' ? undefined : 'اتحفظت إعدادات الغرفة ✓ هتطبق على الشهر الجاي.')}>
+          {dirty ? 'احفظ الإعدادات' : 'مفيش تعديلات لسه'}</button>
+        {dirty && <button className="btn secondary big" style={{ marginTop: 8 }}
+          onClick={() => { setCfg(normalizeConfig(data.room.config)); setName(data.room.name) }}>
+          ارجع لآخر نسخة محفوظة</button>}
       </div>}
-      <h3>كتالوج القواعد (تفعيل/إيقاف لكل غرفة)</h3>
-      <div className="grid2">
-        {RULE_CATALOG.map(([code, label]) => (
-          <label key={code} style={{ color: 'var(--ink)', margin: 4 }}>
-            <input type="checkbox" style={{ width: 'auto', minHeight: 0 }}
-              checked={!cfg.disabledRules.includes(code)}
-              onChange={(e) => setCfg({ ...cfg, disabledRules: e.target.checked
-                ? cfg.disabledRules.filter((c) => c !== code) : [...cfg.disabledRules, code] })} />{' '}
-            <b>{code}</b> {label}
-          </label>
-        ))}
-      </div>
-      {write && <button className="btn" style={{ marginTop: 14 }}
-        onClick={() => act(() => api(`/api/rooms/${roomId}`, { method: 'PATCH', body: { config: cfg } }), 'اتحفظت إعدادات الغرفة.')}>
-        احفظ الإعدادات</button>}
       {data.role === 'owner' && <div className="row" style={{ marginTop: 18 }}>
         <button className="btn secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`, { method: 'PATCH', body: { status: data.room.status === 'archived' ? 'open' : 'archived' } }))}>
           {data.room.status === 'archived' ? 'رجّع الغرفة من الأرشيف' : 'أرشف الغرفة (التسجيل يقفل وكل حاجة تفضل قابلة للتصدير)'}</button>
@@ -368,6 +426,7 @@ function Rules({ data, roomId, write, act }: any) {
   )
 }
 
+
 function Grid({ state, cells, onCell, showUnavail }: any) {
   const dim = daysInMonthOf(state.project.month)
   const map = new Map<string, any>(cells.map((c: any) => [`${c.personId}|${c.day}`, c]))
@@ -377,7 +436,7 @@ function Grid({ state, cells, onCell, showUnavail }: any) {
       <thead><tr><th className="name">الاسم</th>
         {Array.from({ length: dim }, (_, i) => i + 1).map((d) =>
           <th key={d}>{d}<br /><span className="small">{WEEKDAYS_AR[weekdayOf(state.project.month, d)].slice(0, 4)}</span></th>)}
-        <th>L</th><th>N</th><th>M</th><th>%</th></tr></thead>
+        {state.cfg.shiftTypes.map((s: string) => <th key={s} title={shiftName(state.cfg, s)}>{s}</th>)}<th>%</th></tr></thead>
       <tbody>
         {state.people.filter((p: Person) => !p.excluded).map((p: Person) => {
           const mine = cells.filter((c: any) => c.personId === p.id && c.shift)
@@ -388,15 +447,15 @@ function Grid({ state, cells, onCell, showUnavail }: any) {
               const pref = prefMap.get(`${p.id}|${d}`)
               const changed = c?.shift && pref?.shift !== c.shift && state.submissions.some((s: any) => s.personId === p.id)
               return <td key={d}>
-                <button className={'cellbtn ' + (c?.shift ?? '') + (changed ? ' changed' : '') + (showUnavail && pref?.unavailable ? ' unavail' : '')}
+                <button className={'cellbtn' + (changed ? ' changed' : '') + (showUnavail && pref?.unavailable ? ' unavail' : '')}
+                  style={c?.shift ? { background: shiftColor(state.cfg, c.shift) + '26', color: shiftColor(state.cfg, c.shift) } : {}}
                   title={c?.department ?? (pref?.unavailable ? 'مش متاح' : '')}
                   onClick={() => onCell?.(p, d, c)}>
                   {c?.shift ?? (showUnavail && pref?.unavailable ? '✕' : '')}
                 </button></td>
             })}
-            <td>{mine.filter((c: any) => c.shift === 'L').length}</td>
-            <td>{mine.filter((c: any) => c.shift === 'N').length}</td>
-            <td>{mine.filter((c: any) => c.shift === 'M').length}</td>
+{state.cfg.shiftTypes.map((s: string) =>
+              <td key={s}>{mine.filter((c: any) => c.shift === s).length}</td>)}
             <td className={'band-' + (f?.band ?? 'white')}>{f?.pct != null ? Math.round(f.pct) : 'ما سجّلش'}</td>
           </tr>
         })}
@@ -413,7 +472,7 @@ function Prefs({ state, write, act }: any) {
     <div className="card">
       <h2>الرغبات زي ما اتسجلت</h2>
       <p className="sub">سجّل {submitted.size} من {state.people.filter((p: Person) => !p.excluded).length} ·
-        طلبات لونج {demand('L')} · نايت {demand('N')}{state.cfg.shiftTypes.includes('M') && ` · مورنينج ${demand('M')}`} ·
+        {state.cfg.shiftTypes.map((s: string) => `طلبات ${shiftName(state.cfg, s)} ${demand(s)}`).join(' · ')} ·
         ✕ = مش متاح. دوس على خلية عشان تعدّل رغبة الشخص (أدمن).</p>
       <div className="row" style={{ marginBottom: 10 }}>
         <select style={{ maxWidth: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
@@ -470,7 +529,7 @@ function Builder({ state, write, act }: any) {
         دوس على خلية لتغييرها يدويًا (القواعد الصلبة بتتراجع مع كل تعديل وبيتسجل في السجل).</p>
       <div className={'msg ' + (state.feasibility.ok ? 'ok' : 'err')}>{state.feasibility.lines.join('\n')}</div>
       {(state.cfg.shiftTypes as Shift[]).map((s) => (
-        <div key={s}><h3>تغطية {SHIFT_AR[s]}</h3><div className="covbar">
+        <div key={s}><h3>تغطية {shiftName(state.cfg, s)}</h3><div className="covbar">
           {cov.filter((c) => c.shift === s).map((c) => (
             <div key={c.day} className={'covday ' + (c.state === 'in' ? '' : c.state)}>{c.day}<br /><b>{c.count}</b><br />{c.min}–{c.max}</div>
           ))}</div></div>
@@ -482,7 +541,7 @@ function Builder({ state, write, act }: any) {
           const assignments = state.assignments.filter((a: AssignCell) => !(a.personId === p.id && a.day === d))
           if (nextVal) assignments.push({ personId: p.id, day: d, shift: nextVal, department: c?.department ?? null })
           try {
-            await act(() => api(`/api/projects/${state.project.id}/assignments`, { body: { assignments } }))
+            await act(() => api(`/api/projects/${state.project.id}/assignments`, { body: { assignments, baseVersion: state.project.version } }))
           } catch (e: any) {
             if (String(e.message).includes('مقفول') && confirm(e.message + '\n\nتأكد التعديل؟'))
               await act(() => api(`/api/projects/${state.project.id}/assignments`, { body: { assignments, confirmFirstDay: true } })).catch(() => {})
@@ -568,7 +627,10 @@ function Exports({ state, write, owner, act }: any) {
       <p className="small">الـ PDF بيفتح صفحة جاهزة للطباعة (عشان العربي يطلع مظبوط) — اختار «حفظ كـ PDF».</p>
       {write && <>
         <h3>استيراد ملف راجع من Excel</h3>
-        <input type="file" accept=".xlsx" onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])} />
+        <label className="file-btn">
+          <input type="file" accept=".xlsx" hidden onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])} />
+          📁 اختار ملف xlsx الراجع من Excel
+        </label>
         {violations.length > 0 && <>
           <div className="msg err">{violations.length} مخالفة في الملف. مفيش حاجة اتحفظت.</div>
           <ul>{violations.slice(0, 40).map((v: any, i: number) => <li key={i}><b>{v.code}</b> {v.message}</li>)}</ul>
@@ -592,7 +654,8 @@ function Exports({ state, write, owner, act }: any) {
 function Messages({ state }: any) {
   const [msgs, setMsgs] = useState<Array<{ personId: string; name: string; message: string }>>([])
   const [csv, setCsv] = useState('')
-  const [deadline, setDeadline] = useState('')
+  const [q, setQ] = useState('')
+  const [showAll, setShowAll] = useState(false)
   useEffect(() => {
     api(`/api/projects/${state.project.id}/messages`).then((r) => { setMsgs(r.messages); setCsv(r.csv) }).catch(() => {})
   }, [state.project.id, state.project.version])
@@ -604,14 +667,20 @@ function Messages({ state }: any) {
         <button className="btn secondary" onClick={() => copyText(msgs.map((m) => m.message).join('\n\n———\n\n'))}>انسخ الكل</button>
         <button className="btn secondary" onClick={() => download(`messages-${state.project.month}.csv`, csv, 'text/csv;charset=utf-8')}>نزّل CSV</button>
       </div>
-      {msgs.map((m) => (
+      <input placeholder="دوّر باسم الشخص…" value={q} style={{ marginTop: 14 }}
+        onChange={(e) => setQ(e.target.value)} />
+      {msgs.filter((m) => !q.trim() || m.name.includes(q.trim()))
+        .slice(0, showAll ? undefined : 20).map((m) => (
         <div key={m.personId} style={{ marginTop: 16 }}>
           <div className="row spread"><b>{m.name}</b>
             <button className="btn small" onClick={() => copyText(m.message)}>انسخ الرسالة</button></div>
           <textarea className="msgtext" readOnly value={m.message} />
         </div>
       ))}
-      {!msgs.length && <p>لسه مفيش روستر مبني.</p>}
+      {!msgs.length && <div className="empty"><span className="big">💬</span>لسه مفيش روستر مبني — ابنيه الأول وهتلاقي رسالة جاهزة لكل شخص.</div>}
+      {!showAll && msgs.length > 20 && !q &&
+        <button className="btn secondary big" style={{ marginTop: 14 }} onClick={() => setShowAll(true)}>
+          ورّيني كل الرسايل ({msgs.length})</button>}
     </div>
   )
 }

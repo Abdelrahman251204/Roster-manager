@@ -6,14 +6,26 @@ Live: https://roster-manager.icura-ecg.workers.dev/
 (`icura-ecg` is the Cloudflare account subdomain, not the Icura project.)
 
 ## How it works
-- **Owner** signs up first (first account = owner), creates rooms (name,
-  shifts/quotas/coverage/rules per room, JSON name list), opens a month.
+- **Owner** signs up first (first account = owner), creates rooms and opens a
+  month. **Room settings are fully custom** (2026-12-17): presets (maternity
+  kiosk / plain / blank / copy another room) are only starting points — shift
+  types can be added/removed/renamed with own code, hours, per-person quota,
+  daily coverage (incl. per-weekday), colour and "closes next day" flag;
+  rule thresholds + toggles, fulfilment bands, rotation departments/counts,
+  intake close timing and edit window are all editable at creation and later
+  in room settings, validated server-side (`validateConfig`). Settings apply
+  to new months; a live month keeps its config snapshot. People can be added
+  by pasting one name per line (optional phone), one-by-one, or JSON/file.
 - Each room has a **share link** (`/r/<token>`): people type their full name
   (autocomplete after 3+ chars, matches only) + mobile, pick days on the
   month grid, mark at most 3 «مش متاح». Rules R-01…R-18 refuse invalid plans
   inside the form with the PRD's exact Arabic messages, and the Worker
   re-validates everything server-side. Priority is by first submission
-  (R-18); edits keep the original rank; edit code + name/mobile fallback.
+  (R-18); edits keep the original rank. **No code is needed to start or
+  submit**; on successful submission the person is issued an **edit code**
+  (shown once, copy button, keep-it instruction) which, with their name, is
+  required to edit later. Lost code: owner/room-admin can view/reset it from
+  the People tab (audited). Draft picks survive page closure on the phone.
 - **Builder**: feasibility pre-flight (R-29), deterministic auto-build
   (hard rules > coverage > exact quota > fewest changed preferences),
   manual grid edits with live coverage/violations, exceptions with written
@@ -49,11 +61,18 @@ Live: https://roster-manager.icura-ecg.workers.dev/
   the gatekeeper, so an exposed key must be rotated immediately.
 - Phone numbers are never exported. Public link shows no roster, no other
   people's preferences, no aggregate counts before identification.
+- Scale hardening (2026-12-17): hot-path D1 indexes, batched writes, no N+1
+  on the rooms list, payload caps, generous per-IP+room rate limits on public
+  endpoints (group rush friendly), optimistic-concurrency check on manual
+  roster edits, cache headers, dark mode + PWA manifest/theme. Local load
+  harness (`scripts/load-test.mjs`): 46-person intake validation p95 <0.1ms,
+  builder ~0.7s at 46 people and ~2.2s at 200, zero violations both.
 
 ## Run / test / deploy
 ```bash
 npm install
-npm test            # rules + domain + builder + artefacts acceptance suites
+npm test            # rules + domain + builder + artefacts + custom-settings suites
+npm run load-test   # local scale harness: 46-person rush + 200-person room (no live data)
 npm run build       # typecheck + production build
 python3 scripts/deploy.py   # build, bundle worker, deploy roster-manager only
 ```

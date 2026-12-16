@@ -3,7 +3,7 @@
 // "Save as PDF" — that is deliberate: the browser's text engine shapes
 // Arabic correctly, which hand-rolled PDF generators do not.
 import {
-  SHIFT_AR, WEEKDAYS_AR, daysInMonthOf, weekdayOf, monthLabelOf, fulfilment,
+  WEEKDAYS_AR, shiftName, daysInMonthOf, weekdayOf, monthLabelOf, fulfilment,
 } from './domain.ts'
 import type { WorkbookData } from './xlsx.ts'
 
@@ -91,7 +91,7 @@ function dayByDay(data: PdfData): string {
         .map((a) => nameOf.get(a.personId) ?? a.personId)
       const hours = data.cfg.shiftHours[shift]
       return `<section class="shift-col" data-shift="${shift}">
-        <h3>${SHIFT_AR[shift]} <span class="hours">(${hours.start}–${hours.end})</span></h3>
+        <h3>${shiftName(data.cfg, shift)} <span class="hours">(${hours.start}–${hours.end})</span></h3>
         <p class="headcount">العدد: ${names.length}</p>
         <ul>${names.map((n) => `<li>${esc(n)}</li>`).join('') || '<li>—</li>'}</ul>
       </section>`
@@ -105,7 +105,7 @@ function dayByDay(data: PdfData): string {
 }
 
 function fulfilmentPdf(data: PdfData): string {
-  const rows = fulfilment(data.people, data.prefs, data.assignments, data.submittedIds)
+  const rows = fulfilment(data.people, data.prefs, data.assignments, data.submittedIds, data.cfg.bands)
   const scored = rows.filter((f) => f.pct != null)
   const totalReq = scored.reduce((s, f) => s + f.requested, 0)
   const totalMatched = scored.reduce((s, f) => s + f.matched, 0)
@@ -130,7 +130,7 @@ function fulfilmentPdf(data: PdfData): string {
 }
 
 function beforeAfter(data: PdfData): string {
-  const rows = fulfilment(data.people, data.prefs, data.assignments, data.submittedIds)
+  const rows = fulfilment(data.people, data.prefs, data.assignments, data.submittedIds, data.cfg.bands)
   const fById = new Map(rows.map((f) => [f.personId, f]))
   const dayList = (cells: Array<{ day: number; label: string }>) =>
     cells.length ? cells.map((c) => `${c.day} ${c.label}`).join('، ') : '—'
@@ -143,9 +143,9 @@ function beforeAfter(data: PdfData): string {
       .filter((a) => a.personId === person.id)
       .sort((a, b) => a.day - b.day)
     const prefText = !submitted ? 'ما سجّلش' : dayList(prefs.map((p) => ({
-      day: p.day, label: p.unavailable ? 'مش متاح' : SHIFT_AR[p.shift!],
+      day: p.day, label: p.unavailable ? 'مش متاح' : shiftName(data.cfg, p.shift!),
     })))
-    const finalText = dayList(assigns.map((a) => ({ day: a.day, label: SHIFT_AR[a.shift] })))
+    const finalText = dayList(assigns.map((a) => ({ day: a.day, label: shiftName(data.cfg, a.shift) })))
     let diffText = 'لا فرق'
     if (!submitted) diffText = '—'
     else {
@@ -154,7 +154,7 @@ function beforeAfter(data: PdfData): string {
       const diffs = [...new Set([...prefMap.keys(), ...assignMap.keys()])]
         .filter((d) => prefMap.get(d) !== assignMap.get(d))
         .sort((a, b) => a - b)
-        .map((d) => `يوم ${d}: طلبت ${prefMap.has(d) ? SHIFT_AR[prefMap.get(d)!] : 'مفيش شيفت'} ← ${assignMap.has(d) ? SHIFT_AR[assignMap.get(d)!] : 'مفيش شيفت'}`)
+        .map((d) => `يوم ${d}: طلبت ${prefMap.has(d) ? shiftName(data.cfg, prefMap.get(d)!) : 'مفيش شيفت'} ← ${assignMap.has(d) ? shiftName(data.cfg, assignMap.get(d)!) : 'مفيش شيفت'}`)
       if (diffs.length) diffText = diffs.join('؛ ')
     }
     const f = fById.get(person.id)

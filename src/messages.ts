@@ -1,7 +1,7 @@
 // Per-person outbound messages (PRD §11.1, verbatim template).
 // The app never sends: this module only prepares copyable text / CSV.
 import {
-  SHIFT_AR, WEEKDAYS_AR, weekdayOf, monthLabelOf, fulfilment, priorityRanks,
+  WEEKDAYS_AR, shiftName, weekdayOf, monthLabelOf, fulfilment, priorityRanks,
 } from './domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from './domain.ts'
 
@@ -14,6 +14,17 @@ export interface MessageInput {
 
 const pctLabel = (pct: number) => `${Number.isInteger(pct) ? pct : pct.toFixed(1)}%`
 
+const derivedCache = new WeakMap<MessageInput, {
+  ful: ReturnType<typeof fulfilment>; ranks: ReturnType<typeof priorityRanks> }>()
+function derived(input: MessageInput) {
+  let d = derivedCache.get(input)
+  if (!d) {
+    d = { ful: fulfilment(input.people, input.prefs, input.assignments, input.submittedIds, input.cfg.bands),
+          ranks: priorityRanks(input.prefs, input.submittedAt, input.cfg, input.month) }
+    derivedCache.set(input, d)
+  }
+  return d
+}
 export function personMessage(input: MessageInput, personId: string): string {
   const person = input.people.find((p) => p.id === personId)
   if (!person) throw new Error(`personMessage: unknown person ${personId}`)
@@ -34,14 +45,13 @@ export function personMessage(input: MessageInput, personId: string): string {
     const hours = input.cfg.shiftHours[a.shift]
     lines.push(
       `${WEEKDAYS_AR[weekdayOf(input.month, a.day)]} ${a.day} ${monthLabel}, ` +
-      `${SHIFT_AR[a.shift]} (${hours.start}–${hours.end})`,
+      `${shiftName(input.cfg, a.shift)} (${hours.start}–${hours.end})`,
     )
   }
 
   // Fulfilment line: omitted for people who never submitted (PRD §11.1).
   if (submitted) {
-    const f = fulfilment(input.people, input.prefs, input.assignments, input.submittedIds)
-      .find((x) => x.personId === personId)
+    const f = derived(input).ful.find((x) => x.personId === personId)
     if (f && f.pct != null)
       lines.push(`رغبتك اتحققت: ${f.matched} من ${f.requested} (${pctLabel(f.pct)}).`)
 
@@ -58,14 +68,14 @@ export function personMessage(input: MessageInput, personId: string): string {
       const asked = prefMap.get(day)
       const got = assignMap.get(day)
       lines.push(
-        `اتغيّر لك يوم ${day}: طلبت ${asked ? SHIFT_AR[asked] : 'مفيش شيفت'}، ` +
-        `والروستر ${got ? SHIFT_AR[got] : 'مفيش شيفت'}.`,
+        `اتغيّر لك يوم ${day}: طلبت ${asked ? shiftName(input.cfg, asked) : 'مفيش شيفت'}، ` +
+        `والروستر ${got ? shiftName(input.cfg, got) : 'مفيش شيفت'}.`,
       )
     }
   }
 
   // Crowding block (R-18): only days where the person ranks outside the cap.
-  const ranks = priorityRanks(input.prefs, input.submittedAt, input.cfg, input.month)
+  const ranks = derived(input).ranks
   const crowded = input.prefs
     .filter((p) => p.personId === personId && p.shift && !p.unavailable)
     .map((p) => ({ pref: p, rank: ranks.get(`${personId}|${p.day}`) }))
@@ -76,7 +86,7 @@ export function personMessage(input: MessageInput, personId: string): string {
     for (const { pref, rank } of crowded) {
       lines.push(
         `${WEEKDAYS_AR[weekdayOf(input.month, pref.day)]} ${pref.day} ${monthLabel}, ` +
-        `${SHIFT_AR[pref.shift!]}: إنت رقم ${rank!.rank} من ${rank!.cap}، فممكن يتغيّر.`,
+        `${shiftName(input.cfg, pref.shift!)}: إنت رقم ${rank!.rank} من ${rank!.cap}، فممكن يتغيّر.`,
       )
     }
     lines.push('الأولوية باللي سجّل الأول.')

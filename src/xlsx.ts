@@ -5,7 +5,7 @@
 // went through Excel/LibreOffice comes back in that shape.
 // Phone numbers are never written to the file (PRD §12.2).
 import {
-  SHIFT_AR, WEEKDAYS_AR, daysInMonthOf, weekdayOf, monthLabelOf,
+  WEEKDAYS_AR, shiftName, daysInMonthOf, weekdayOf, monthLabelOf,
   dailyRange, fulfilment, normalizeName,
 } from './domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell, Shift } from './domain.ts'
@@ -210,16 +210,16 @@ function peopleSheet(data: WorkbookData, kind: 'roster' | 'prefs'): SheetDef {
     [{ v: titleOf(data), s: S.title }],
     [{ v: 'code', s: S.header }, { v: 'name', s: S.header }, { v: 'room', s: S.header },
      ...dayHeaders,
-     { v: 'L', s: S.header }, { v: 'N', s: S.header }, { v: 'M', s: S.header }, { v: 'total', s: S.header }],
+     ...data.cfg.shiftTypes.map((s) => ({ v: s, s: S.header })), { v: 'total', s: S.header }],
   ]
   for (const person of data.people) {
-    const counts: Record<Shift, number> = { L: 0, N: 0, M: 0 }
+    const counts: Record<string, number> = Object.fromEntries(data.cfg.shiftTypes.map((s) => [s, 0]))
     const dayCells: Cell[] = []
     for (let d = 1; d <= dim; d++) {
       const pref = prefMap.get(`${person.id}|${d}`)
       if (kind === 'prefs') {
         if (pref?.unavailable) dayCells.push({ v: 'مش متاح', s: S.unavailable })
-        else if (pref?.shift) { counts[pref.shift]++; dayCells.push({ v: pref.shift, s: S.center }) }
+        else if (pref?.shift) { counts[pref.shift] = (counts[pref.shift] ?? 0) + 1; dayCells.push({ v: pref.shift, s: S.center }) }
         else dayCells.push({ v: null })
       } else {
         const a = assignMap.get(`${person.id}|${d}`)
@@ -228,20 +228,20 @@ function peopleSheet(data: WorkbookData, kind: 'roster' | 'prefs'): SheetDef {
         // Non-submitters have no preference to differ from, so no red.
         const changed = data.submittedIds.has(person.id) &&
           (pref?.unavailable ? !!a : (pref?.shift ?? null) !== (a?.shift ?? null))
-        if (a) counts[a.shift]++
+        if (a) counts[a.shift] = (counts[a.shift] ?? 0) + 1
         dayCells.push({ v: a?.shift ?? null, s: changed ? S.red : S.center })
       }
     }
     rows.push([
       { v: person.code }, { v: person.fullName }, { v: data.roomName },
       ...dayCells,
-      { v: counts.L, s: S.center }, { v: counts.N, s: S.center }, { v: counts.M, s: S.center },
-      { v: counts.L + counts.N + counts.M, s: S.center },
+      ...data.cfg.shiftTypes.map((s) => ({ v: counts[s] ?? 0, s: S.center })),
+      { v: Object.values(counts).reduce((a, b) => a + b, 0), s: S.center },
     ])
   }
   return {
     name: kind === 'roster' ? 'الروستر' : 'الرغبات', rows, freezeCols: 3,
-    widths: [10, 28, 16, ...Array(dim).fill(7), 6, 6, 6, 8],
+    widths: [10, 28, 16, ...Array(dim).fill(7), ...data.cfg.shiftTypes.map(() => 6), 8],
     rowHeights: { 2: 30 },
   }
 }
@@ -252,7 +252,7 @@ function coverageSheet(data: WorkbookData): SheetDef {
   const header: Cell[] = [{ v: 'اليوم', s: S.header }, { v: 'يوم الأسبوع', s: S.header }]
   for (const sh of shifts) {
     header.push(
-      { v: `${SHIFT_AR[sh]} (${sh})`, s: S.header },
+      { v: `${shiftName(data.cfg, sh)} (${sh})`, s: S.header },
       { v: `الحد الأدنى ${sh}`, s: S.header },
       { v: `الحد الأقصى ${sh}`, s: S.header },
       { v: `الفرق عن النطاق ${sh}`, s: S.header },
@@ -284,7 +284,7 @@ function fulfilmentSheet(data: WorkbookData): SheetDef {
      { v: 'المطلوب', s: S.header }, { v: 'المتحقق', s: S.header }, { v: 'النسبة %', s: S.header },
      { v: 'الحالة', s: S.header }],
   ]
-  const byId = new Map(fulfilment(data.people, data.prefs, data.assignments, data.submittedIds)
+  const byId = new Map(fulfilment(data.people, data.prefs, data.assignments, data.submittedIds, data.cfg.bands)
     .map((f) => [f.personId, f]))
   for (const person of data.people) {
     const f = byId.get(person.id)!
@@ -537,8 +537,9 @@ export async function importXlsx(bytes: Uint8Array, data: WorkbookData): Promise
   const isCode = (v: string) => ['code', 'الكود', 'كود'].includes(v.trim().toLowerCase())
   const isName = (v: string) => ['name', 'الاسم', 'اسم'].includes(v.trim().toLowerCase())
   const isRoom = (v: string) => ['room', 'الغرفة', 'غرفة'].includes(v.trim().toLowerCase())
-  const isComputed = (v: string) =>
-    ['l', 'n', 'm', 'total', 'المجموع', 'الإجمالي', 'الاجمالي'].includes(v.trim().toLowerCase())
+  const computedCols = new Set(['l', 'n', 'm', 'total', 'المجموع', 'الإجمالي', 'الاجمالي',
+    ...data.cfg.shiftTypes.map((s) => s.toLowerCase())])
+  const isComputed = (v: string) => computedCols.has(v.trim().toLowerCase())
   const dayOfHeader = (v: string): number | null => {
     const m = v.trim().match(/^(\d{1,2})(?:\s|[\n\r\-–—/]|$)/)
     return m ? Number(m[1]) : null
@@ -640,12 +641,14 @@ export async function importXlsx(bytes: Uint8Array, data: WorkbookData): Promise
       const raw = dayValues[i]
       if (!raw) return
       const upper = raw.toUpperCase()
-      if (upper === 'L' || upper === 'N' || upper === 'M') {
-        assignments.push({ personId: person.id, day, shift: upper as Shift, source: 'import' })
+      const byName = data.cfg.shifts?.find((s) => s.name === raw.trim())?.code
+      const code = data.cfg.shiftTypes.includes(upper) ? upper : byName
+      if (code) {
+        assignments.push({ personId: person.id, day, shift: code, source: 'import' })
       } else {
         violations.push({
           code: 'R-42', personId: person.id, day,
-          message: `يوم ${day} عند ${person.fullName} فيه «${raw}» بالنص. استخدم L أو N أو M بس.`,
+          message: `يوم ${day} عند ${person.fullName} فيه «${raw}» بالنص. استخدم أكواد شيفتات الغرفة بس (${data.cfg.shiftTypes.join(' أو ')}).`,
         })
       }
     })

@@ -20,7 +20,7 @@
 // reports the resulting R-22/R-21/R-26 violation. Same for a lock that
 // clashes with a can't-attend day (R-28 wins, R-26 is reported).
 
-import { dailyRange, daysInMonthOf, feasibility, monthLabelOf } from './domain.ts'
+import { dailyRange, daysInMonthOf, feasibility, monthLabelOf, restAfterShifts } from './domain.ts'
 import type { AssignCell, Person, PrefCell, RoomConfig } from './domain.ts'
 import { validateAssignments } from './rules.ts'
 import type { Shift, Violation } from './rules.ts'
@@ -97,6 +97,7 @@ class Builder {
   private dayCounts: number[][]       // [day][shiftIdx]
   private maxPer7: number
   private maxOffRun: number
+  private restAfter = new Set<string>()
 
   private input: BuildInput
   private params: AttemptParams
@@ -113,6 +114,7 @@ class Builder {
     this.quota = this.shifts.map((s) => cfg.quotas[s] ?? 0)
     this.maxPer7 = cfg.maxShiftsPer7Days ?? 4
     this.maxOffRun = cfg.maxConsecutiveDaysOff ?? 5
+    this.restAfter = new Set(restAfterShifts(cfg))
     this.people = input.people.filter((p) => !p.excluded)
       .sort((a, b) => a.code.localeCompare(b.code) || a.id.localeCompare(b.id))
     const idxOf = new Map(this.people.map((p, i) => [p.id, i]))
@@ -189,7 +191,7 @@ class Builder {
     for (let d = 0; d < this.dim; d++) {
       if (!row[d]) continue
       if (this.unavailable[p][d]) return false
-      if (row[d] === 'N' && d + 1 < this.dim && row[d + 1]) return false
+      if (row[d] && this.restAfter.has(row[d]!) && d + 1 < this.dim && row[d + 1]) return false
     }
     for (let start = 0; start + 7 <= this.dim; start++) {
       let n = 0
@@ -206,8 +208,8 @@ class Builder {
     const si = this.shiftIdx.get(s)!
     if (this.counts[p][si] >= this.quota[si]) return false
     if (this.dayCounts[d][si] >= this.rangeMax[d][si]) return false
-    if (d > 0 && this.grid[p][d - 1] === 'N') return false
-    if (s === 'N' && d + 1 < this.dim && this.grid[p][d + 1]) return false
+    if (d > 0 && this.grid[p][d - 1] && this.restAfter.has(this.grid[p][d - 1]!)) return false
+    if (this.restAfter.has(s) && d + 1 < this.dim && this.grid[p][d + 1]) return false
     // R-05: every 7-day window containing d must stay within the cap.
     for (let start = Math.max(0, d - 6); start <= Math.min(d, this.dim - 7); start++) {
       let n = 1
@@ -259,7 +261,7 @@ class Builder {
       at(a.p).localeCompare(at(b.p)) ||
       this.people[a.p].code.localeCompare(this.people[b.p].code) ||
       (this.params.seedNightFirst
-        ? (a.s === 'N' ? 0 : 1) - (b.s === 'N' ? 0 : 1) || a.d - b.d
+        ? (this.restAfter.has(a.s) ? 0 : 1) - (this.restAfter.has(b.s) ? 0 : 1) || a.d - b.d
         : a.d - b.d))
     for (const { p, d, s } of cells) if (this.canPlace(p, d, s)) this.setCell(p, d, s)
   }
@@ -300,14 +302,14 @@ class Builder {
     score += this.params.spacing * Math.min(nearest, 4) - 4 * window
     // A night also spends tomorrow; prefer nights whose tomorrow is already
     // unavailable rather than a day the person could still work.
-    if (s === 'N' && d + 1 < this.dim && this.unavailable[p][d + 1]) score += 8
+    if (this.restAfter.has(s) && d + 1 < this.dim && this.unavailable[p][d + 1]) score += 8
     score += this.params.noise * hash01(p, d, si, this.attempt)
     return score
   }
 
   private fill() {
     const order = [...this.shifts].sort((a, b) => {
-      if (this.params.nightFirst && (a === 'N') !== (b === 'N')) return a === 'N' ? -1 : 1
+      if (this.params.nightFirst && this.restAfter.has(a) !== this.restAfter.has(b)) return this.restAfter.has(a) ? -1 : 1
       return (this.quota[this.shiftIdx.get(b)!] - this.quota[this.shiftIdx.get(a)!])
         || a.localeCompare(b)
     })
@@ -611,6 +613,8 @@ export function buildRoster(input: BuildInput): BuildResult {
     monthLabel: monthLabelOf(month),
     daily,
     disabledRules: cfg.disabledRules,
+    shiftNames: Object.fromEntries(cfg.shifts.map((s) => [s.code, s.name])),
+    restAfterShifts: restAfterShifts(cfg),
   }, { firstDayLock: input.firstDayLock ?? null })
 
   return { assignments, violations, feasibility: feas, changedCells: best!.changedCells }

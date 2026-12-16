@@ -2,7 +2,7 @@
 // No I/O here: same implementation runs in the browser (instant refusal)
 // and in the Worker (server re-check on submit).
 
-export type Shift = 'L' | 'N' | 'M'
+export type Shift = string // custom shift code, e.g. 'L', 'N', or any room-defined code
 
 export interface DayEntry {
   day: number // day of month, 1-based
@@ -18,6 +18,8 @@ export interface RoomRulesConfig {
   maxUnavailableDays: number // R-17, default 3
   daysInMonth: number
   monthLabel: string // Arabic month name for messages, e.g. "يناير"
+  shiftNames?: Record<string, string> // custom names; falls back to SHIFT_AR/code
+  restAfterShifts?: string[] // shifts that close the next day (default: ['N'] if present)
 }
 
 export interface Violation {
@@ -28,9 +30,11 @@ export interface Violation {
   message: string
 }
 
-const SHIFT_AR: Record<Shift, string> = { L: 'لونج', N: 'نايت', M: 'مورنينج' }
+const SHIFT_AR: Record<string, string> = { L: 'لونج', N: 'نايت', M: 'مورنينج' }
 
 export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): Violation[] {
+  const nameOf = (s: string) => cfg.shiftNames?.[s] ?? SHIFT_AR[s] ?? s
+  const restAfter = new Set(cfg.restAfterShifts ?? (cfg.shiftTypes.includes('N') ? ['N'] : []))
   const out: Violation[] = []
   const byDay = new Map<number, DayEntry>()
   const m = cfg.monthLabel
@@ -50,9 +54,9 @@ export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): 
         message: 'اليوم ده عامل «مش متاح». شيل علامة «مش متاح» الأول لو عايز تحط عليه شيفت.' })
     }
     if (e.shift && !cfg.shiftTypes.includes(e.shift)) {
-      const has = cfg.shiftTypes.map((s) => SHIFT_AR[s]).join(' و')
+      const has = cfg.shiftTypes.map((s) => nameOf(s)).join(' و')
       out.push({ code: 'R-09', severity: 'block', day: e.day,
-        message: `الغرفة دي فيها ${has} بس، مفيش ${SHIFT_AR[e.shift]}.` })
+        message: `الغرفة دي فيها ${has} بس، مفيش ${nameOf(e.shift)}.` })
     }
   }
 
@@ -64,14 +68,19 @@ export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): 
 
   // R-01 / R-02: a night closes the following day (split messages per PRD §8.1)
   for (const e of shifts) {
-    if (e.shift !== 'N') continue
+    if (!restAfter.has(e.shift!)) continue
     const next = byDay.get(e.day + 1)
-    if (next?.shift === 'N') {
+    const nm = nameOf(e.shift!)
+    if (next?.shift === e.shift) {
       out.push({ code: 'R-01', severity: 'block', day: e.day + 1,
-        message: `مينفعش نايتين ورا بعض. عندك نايت يوم ${e.day} ${m}، فمينفعش تحط نايت يوم ${e.day + 1} كمان.` })
+        message: e.shift === 'N'
+          ? `مينفعش نايتين ورا بعض. عندك نايت يوم ${e.day} ${m}، فمينفعش تحط نايت يوم ${e.day + 1} كمان.`
+          : `مينفعش ${nm} ورا بعض. عندك ${nm} يوم ${e.day} ${m}، فمينفعش تحط ${nm} يوم ${e.day + 1} كمان.` })
     } else if (next?.shift) {
       out.push({ code: 'R-02', severity: 'block', day: e.day + 1,
-        message: `بعد النايت مفيش شيفت تاني يوم. نايت يوم ${e.day} معناها يوم ${e.day + 1} راحة، فشيل شيفت يوم ${e.day + 1} الأول.` })
+        message: e.shift === 'N'
+          ? `بعد النايت مفيش شيفت تاني يوم. نايت يوم ${e.day} معناها يوم ${e.day + 1} راحة، فشيل شيفت يوم ${e.day + 1} الأول.`
+          : `بعد ال${nm} مفيش شيفت تاني يوم. ${nm} يوم ${e.day} معناها يوم ${e.day + 1} راحة، فشيل شيفت يوم ${e.day + 1} الأول.` })
     }
   }
 
@@ -84,9 +93,9 @@ export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): 
       out.push({
         code: s === 'L' ? 'R-03' : s === 'N' ? 'R-04' : 'R-03',
         severity: 'block',
-        message: s === 'N'
+        message: s === 'N' && !cfg.shiftNames?.[s]
           ? `الحد بتاعك ${cap} نايت وإنت خلصتهم. اختار لونج أو مورنينج.`
-          : `الحد بتاعك ${cap} ${SHIFT_AR[s]} وإنت خلصتهم. لو محتاج تزوّد، قول للأدمن يفتحلك استثناء.`,
+          : `الحد بتاعك ${cap} ${nameOf(s)} وإنت خلصتهم. لو محتاج تزوّد، قول للأدمن يفتحلك استثناء.`,
       })
     }
   }
@@ -176,7 +185,7 @@ export function validateAssignments(
       const n = mine.filter((c) => c.shift === s).length
       if (n !== quota)
         push({ code: 'R-22', severity: 'block', personId: person.id,
-          message: `${person.fullName} ${n < quota ? 'ناقص' : 'زايد'}: ${n} من ${quota} ${SHIFT_AR[s]}.` })
+          message: `${person.fullName} ${n < quota ? 'ناقص' : 'زايد'}: ${n} من ${quota} ${cfg.shiftNames?.[s] ?? SHIFT_AR[s] ?? s}.` })
     }
     // R-31: R-01/R-02/R-05 re-checked on assignments
     for (const v of validatePreferences(mine.map((c) => ({ day: c.day, shift: c.shift })),
@@ -236,10 +245,10 @@ export function validateAssignments(
       const n = assignments.filter((a) => a.day === day && a.shift === s).length
       if (n < range.min)
         push({ code: 'R-20', severity: 'block', day,
-          message: `ال${SHIFT_AR[s]} يوم ${day} فيه ${n} والحد الأدنى ${range.min}.` })
+          message: `ال${cfg.shiftNames?.[s] ?? SHIFT_AR[s] ?? s} يوم ${day} فيه ${n} والحد الأدنى ${range.min}.` })
       if (n > range.max)
         push({ code: 'R-21', severity: 'block', day,
-          message: `ال${SHIFT_AR[s]} يوم ${day} فيه ${n} والحد الأقصى ${range.max}. شيل واحد.` })
+          message: `ال${cfg.shiftNames?.[s] ?? SHIFT_AR[s] ?? s} يوم ${day} فيه ${n} والحد الأقصى ${range.max}. شيل واحد.` })
     }
   }
   return out

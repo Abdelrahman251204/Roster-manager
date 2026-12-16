@@ -14,7 +14,7 @@ import { validatePreferences, validateAssignments, blocking, mirrorDiff } from '
 import type { Shift, DayEntry } from '../src/rules.ts'
 import {
   defaultConfig, daysInMonthOf, monthLabelOf, normalizeName, priorityRanks,
-  feasibility, fulfilment, SHIFT_AR,
+  feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts,
 } from '../src/domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from '../src/domain.ts'
 import { buildRoster, assignDepartments } from '../src/builder.ts'
@@ -25,7 +25,7 @@ import schemaSql from './schema.sql'
 
 interface Env { DB: any; SUPABASE_URL?: string }
 const json = (o: unknown, s = 200) =>
-  new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json; charset=utf-8' } })
+  new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
 const err = (code: string, message: string, s = 400, extra: object = {}) =>
   json({ error: code, message, ...extra }, s)
 const now = () => new Date().toISOString()
@@ -34,6 +34,17 @@ const rand = (n: number) => {
   const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
   const b = new Uint8Array(n); crypto.getRandomValues(b)
   return [...b].map((x) => a[x % a.length]).join('')
+}
+// Abuse protection for public share-link endpoints: generous per-IP+room
+// buckets so a whole WhatsApp group rushing in is fine, scripted abuse is
+// not. In-memory per isolate (best-effort) — D1 stays the source of truth.
+const rateBuckets = new Map<string, { n: number; reset: number }>()
+function rateLimited(key: string, limit: number, windowMs = 60000): boolean {
+  const nowMs = Date.now()
+  const b = rateBuckets.get(key)
+  if (!b || nowMs > b.reset) { rateBuckets.set(key, { n: 1, reset: nowMs + windowMs }); return false }
+  if (rateBuckets.size > 5000) rateBuckets.clear()
+  return ++b.n > limit
 }
 async function sha256(s: string) {
   const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
@@ -54,6 +65,8 @@ async function migrate(env: Env) {
     const clean = s.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').trim()
     if (clean) await env.DB.prepare(clean).run()
   }
+  // Additive column for DBs created before edit_code existed (live-safe).
+  await env.DB.prepare('ALTER TABLE submissions ADD COLUMN edit_code TEXT').run().catch(() => {})
   migrated = true
 }
 const all = async (env: Env, sql: string, ...binds: unknown[]) =>
@@ -81,7 +94,7 @@ async function roomRole(env: Env, account: any, roomId: string): Promise<string 
   if (await one(env, 'SELECT 1 x FROM room_viewers WHERE room_id=? AND account_id=?', roomId, account.id)) return 'viewer'
   return null
 }
-const parseCfg = (s: string): RoomConfig => ({ ...defaultConfig(), ...JSON.parse(s) })
+const parseCfg = (s: string): RoomConfig => normalizeConfig(JSON.parse(s))
 const personOut = (p: any): Person => ({
   id: p.id, code: p.code, fullName: p.full_name, phone: p.phone,
   protected: !!p.protected, mirrorOf: p.mirror_of, mirrorTolerance: p.mirror_tolerance, excluded: !!p.excluded,
@@ -119,21 +132,31 @@ function buildCfgOf(state: any) {
       daysInMonth: daysInMonthOf(state.project.month), monthLabel: monthLabelOf(state.project.month),
       daily: Object.fromEntries(cfg.shiftTypes.map((s) => [s, cfg.daily[s] ?? { min: 0, max: 999 }])),
       disabledRules: cfg.disabledRules,
+      shiftNames: Object.fromEntries(cfg.shifts.map((s) => [s.code, s.name])),
+      restAfterShifts: restAfterShifts(cfg),
     },
   }
 }
 async function saveAssignments(env: Env, state: any, assignments: AssignCell[], version: number) {
-  await run(env, 'DELETE FROM assignments WHERE project_id=?', state.project.id)
-  for (const a of assignments)
-    await run(env, 'INSERT INTO assignments (project_id,person_id,day,shift,department,source,version) VALUES (?,?,?,?,?,?,?)',
-      state.project.id, a.personId, a.day, a.shift, a.department ?? null, a.source ?? 'build', version)
-  await run(env, 'UPDATE projects SET roster_version=? WHERE id=?', version, state.project.id)
+  const stmts = [env.DB.prepare('DELETE FROM assignments WHERE project_id=?').bind(state.project.id),
+    ...assignments.map((a) => env.DB.prepare(
+      'INSERT INTO assignments (project_id,person_id,day,shift,department,source,version) VALUES (?,?,?,?,?,?,?)')
+      .bind(state.project.id, a.personId, a.day, a.shift, a.department ?? null, a.source ?? 'build', version)),
+    env.DB.prepare('UPDATE projects SET roster_version=? WHERE id=?').bind(version, state.project.id)]
+  if (env.DB.batch) await env.DB.batch(stmts)
+  else for (const s of stmts) await s.run()
 }
 
 async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
   const path = url.pathname
   const method = req.method
+  const declared = Number(req.headers.get('content-length') ?? 0)
+  if (declared > 8 * 1024 * 1024) return err('too_large', 'الطلب كبير زيادة عن اللزوم.', 413)
   const body = method === 'GET' ? {} : await req.json().catch(() => ({})) as any
+  if (Array.isArray(body?.entries) && body.entries.length > 62)
+    return err('too_many', 'عدد الأيام المبعوتة أكبر من أيام الشهر.', 413)
+  if (Array.isArray(body?.names) && body.names.length > 1000)
+    return err('too_many', 'أقصى عدد أسماء في المرة الواحدة 1000.', 413)
   const seg = path.split('/').filter(Boolean) // ['api', ...]
 
   if (path === '/api/health') {
@@ -194,10 +217,16 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       let submitted = 0, outOfRange = 0
       if (project) {
         submitted = (await one(env, 'SELECT COUNT(*) n FROM submissions WHERE project_id=?', project.id)).n
-        const st = await projectState(env, project.id)
-        const { rulesCfg } = buildCfgOf(st)
-        outOfRange = validateAssignments(st.people, st.assignments as any, st.prefs, rulesCfg)
-          .filter((v) => v.code === 'R-20' || v.code === 'R-21').length
+        const cfg = parseCfg(project.config_snapshot_json)
+        const counts = await all(env,
+          'SELECT day, shift, COUNT(*) n FROM assignments WHERE project_id=? GROUP BY day, shift', project.id)
+        const cmap = new Map(counts.map((c: any) => [`${c.day}|${c.shift}`, c.n]))
+        const dim = daysInMonthOf(project.month)
+        for (let d = 1; d <= dim; d++) for (const s of cfg.shiftTypes) {
+          const range = cfg.daily[s]; if (!range) continue
+          const n = cmap.get(`${d}|${s}`) ?? 0
+          if (n < range.min || n > range.max) outOfRange++
+        }
       }
       out.push({
         id: r.id, name: r.name, status: r.status, shareToken: r.share_token, shareState: r.share_state,
@@ -213,12 +242,15 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       const anyAdmin = await one(env, 'SELECT 1 x FROM room_admins WHERE account_id=?', account.id)
       if (!anyAdmin) return err('forbidden', 'إنشاء الغرف للمالك أو أدمن غرفة موجودة.', 403)
     }
-    let cfg: RoomConfig = { ...defaultConfig(), ...(body.config ?? {}) }
+    let cfg: RoomConfig = normalizeConfig(body.config ?? defaultConfig())
     if (body.copyFromRoomId) {
       const src = await one(env, 'SELECT * FROM rooms WHERE id=?', body.copyFromRoomId)
       if (!src || !(await roomRole(env, account, src.id))) return err('not_found', 'الغرفة المصدر مش موجودة.', 404)
-      cfg = parseCfg(src.config_json)
+      cfg = body.config ? normalizeConfig(body.config) : parseCfg(src.config_json)
     }
+    const cfgErrs = validateConfig(cfg)
+    if (cfgErrs.length) return err('bad_config', cfgErrs.join('\n'), 422, { errors: cfgErrs })
+    if (!String(body.name ?? '').trim()) return err('bad_name', 'اكتب اسم الغرفة.')
     const names = parseNames(body.names)
     if (body.names != null && names.length === 0)
       return err('bad_names', 'ملف الأسماء ما طلّعش ولا اسم. راجع الشكل: مصفوفة أسماء أو كائنات فيها name.')
@@ -253,14 +285,18 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
     }
     if (seg.length === 3 && method === 'PATCH') {
       if (!write) return err('forbidden', 'مالكش صلاحية تعديل.', 403)
+      if (body.config) {
+        const cfgErrs = validateConfig(body.config)
+        if (cfgErrs.length) return err('bad_config', cfgErrs.join('\n'), 422, { errors: cfgErrs })
+      }
       if (body.config && role === 'admin') { // rule change needs owner approval (PRD §4)
         const id = uid()
         await run(env, 'INSERT INTO approvals (id,room_id,kind,payload_json,requested_by,status,created_at) VALUES (?,?,?,?,?,?,?)',
-          id, roomId, 'rule_change', JSON.stringify(body.config), account.email, 'pending', now())
+          id, roomId, 'rule_change', JSON.stringify(normalizeConfig(body.config)), account.email, 'pending', now())
         await audit(env, roomId, null, account.email, 'approval.request.rule_change')
         return json({ approvalRequested: id, message: 'تغيير القواعد محتاج موافقة المالك. الطلب اتبعت.' })
       }
-      if (body.config) await run(env, 'UPDATE rooms SET config_json=? WHERE id=?', JSON.stringify({ ...defaultConfig(), ...body.config }), roomId)
+      if (body.config) await run(env, 'UPDATE rooms SET config_json=? WHERE id=?', JSON.stringify(normalizeConfig(body.config)), roomId)
       if (body.name) await run(env, 'UPDATE rooms SET name=? WHERE id=?', body.name, roomId)
       if (body.shareState) await run(env, 'UPDATE rooms SET share_state=? WHERE id=?', body.shareState, roomId)
       if (body.status) {
@@ -348,7 +384,7 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       if (await one(env, 'SELECT id FROM projects WHERE room_id=? AND month=?', roomId, month))
         return err('exists', 'فيه مشروع للشهر ده في الغرفة دي خلاص.', 409)
       const id = uid()
-      const closes = body.intakeClosesAt ?? defaultClose(month)
+      const closes = body.intakeClosesAt ?? defaultClose(month, parseCfg(room.config_json).intake.closeDaysBefore)
       await run(env, `INSERT INTO projects (id,room_id,name,month,config_snapshot_json,status,intake_opens_at,intake_closes_at,roster_version,created_at)
         VALUES (?,?,?,?,?,?,?,?,0,?)`,
         id, roomId, `${room.name}، ${monthLabelOf(month)} ${month.slice(0, 4)}`, month, room.config_json,
@@ -359,11 +395,20 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
   }
   return handleProject(req, env, seg, body, account)
 }
-function defaultClose(month: string) {
+function defaultClose(month: string, daysBefore = 3) {
   const [y, m] = month.split('-').map(Number)
-  return new Date(Date.UTC(y, m - 1, 1) - 3 * 864e5).toISOString().slice(0, 10) + 'T23:59:00'
+  return new Date(Date.UTC(y, m - 1, 1) - daysBefore * 864e5).toISOString().slice(0, 10) + 'T23:59:00'
 }
 function parseNames(input: unknown): Array<{ name: string; phone?: string }> {
+  if (typeof input === 'string') {
+    const out: Array<{ name: string; phone?: string }> = []
+    for (const line of input.split(/\r?\n/)) {
+      const s = line.trim(); if (!s) continue
+      const m = s.match(/^(.*?)\s*[,\t|\-]\s*(01\d{9})\s*$/) ?? s.match(/^(.*?)\s+(01\d{9})\s*$/)
+      out.push(m ? { name: m[1].trim(), phone: m[2] } : { name: s })
+    }
+    return out.filter((x) => x.name)
+  }
   if (!Array.isArray(input)) return []
   const out: Array<{ name: string; phone?: string }> = []
   for (const x of input as any[]) {
@@ -394,7 +439,7 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     if (!ap || ap.status !== 'pending') return err('not_found', 'الطلب مش موجود أو اتحسم.', 404)
     if (body.approve) {
       if (ap.kind === 'rule_change')
-        await run(env, 'UPDATE rooms SET config_json=? WHERE id=?', JSON.stringify({ ...defaultConfig(), ...JSON.parse(ap.payload_json) }), ap.room_id)
+        await run(env, 'UPDATE rooms SET config_json=? WHERE id=?', JSON.stringify(normalizeConfig(JSON.parse(ap.payload_json))), ap.room_id)
       if (ap.kind === 'publish' && ap.project_id)
         await run(env, "UPDATE projects SET status='published' WHERE id=?", ap.project_id)
     }
@@ -424,9 +469,9 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
         firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null },
       room: { id: state.room.id, name: state.room.name, shareToken: state.room.share_token },
       role, cfg, people: state.people, prefs: state.prefs, assignments: state.assignments,
-      submissions: state.submissions.map((s: any) => ({ personId: s.person_id, submittedAt: s.submitted_at, updatedAt: s.updated_at })),
+      submissions: state.submissions.map((s: any) => ({ personId: s.person_id, submittedAt: s.submitted_at, updatedAt: s.updated_at, editCode: role === 'viewer' ? null : (s.edit_code ?? null) })),
       violations, feasibility: feas, exceptions: state.exceptions, exports: state.exports,
-      fulfilment: fulfilment(state.people, state.prefs, state.assignments, submittedIds),
+      fulfilment: fulfilment(state.people, state.prefs, state.assignments, submittedIds, cfg.bands),
       ranks: Object.fromEntries(priorityRanks(state.prefs, submittedAt, cfg, state.project.month)),
     })
   }
@@ -468,6 +513,9 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     return json({ version, changedCells: result.changedCells, violations: result.violations, feasibility: result.feasibility })
   }
   if (action === 'assignments' && method === 'PUT') {
+    if (body.baseVersion != null && body.baseVersion !== state.project.roster_version)
+      return err('conflict', 'الروستر اتغيّر من حد تاني وانت شغال. حدّث الصفحة وشوف أحدث نسخة قبل ما تعدّل.', 409,
+        { version: state.project.roster_version })
     const assignments: AssignCell[] = (body.assignments ?? []).map((a: any) => ({
       personId: a.personId, day: Number(a.day), shift: a.shift, department: a.department ?? null, source: 'manual',
     }))
@@ -479,6 +527,15 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     await saveAssignments(env, state, assignDepartments(assignments, cfg), version)
     await audit(env, state.room.id, state.project.id, account.email, 'project.manual_edit', 'v' + version, { cells: assignments.length })
     return json({ version, violations })
+  }
+  if (action === 'edit-code' && method === 'POST') { // lost-code help, audited
+    const person = state.people.find((p: Person) => p.id === body.personId)
+    const sub = state.submissions.find((s: any) => s.person_id === body.personId)
+    if (!person || !sub) return err('not_found', 'الشخص ده لسه ما سجّلش في الشهر ده.', 404)
+    const code = `K-${person.code.replace(/\D/g, '')}-${rand(4)}`
+    await run(env, 'UPDATE submissions SET edit_code=?, edit_code_hash=? WHERE id=?', code, await sha256(code), sub.id)
+    await audit(env, state.room.id, state.project.id, account.email, 'edit_code.reset', person.fullName)
+    return json({ editCode: code, message: `كود تعديل جديد لـ ${person.fullName}: ${code}` })
   }
   if (action === 'exceptions' && method === 'POST') {
     if (role !== 'owner') return err('forbidden', 'الاستثناءات للمالك بس، وبسبب مكتوب.', 403)
@@ -548,14 +605,22 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
   return err('not_found', 'مش موجود.', 404)
 }
 async function savePrefs(env: Env, state: any, personId: string, entries: DayEntry[]) {
-  await run(env, 'DELETE FROM preferences WHERE project_id=? AND person_id=?', state.project.id, personId)
-  for (const e of entries)
-    await run(env, 'INSERT INTO preferences (project_id,person_id,day,shift,unavailable,updated_at) VALUES (?,?,?,?,?,?)',
-      state.project.id, personId, e.day, e.unavailable ? null : (e.shift ?? null), e.unavailable ? 1 : 0, now())
+  const stmts = [env.DB.prepare('DELETE FROM preferences WHERE project_id=? AND person_id=?')
+      .bind(state.project.id, personId),
+    ...entries.map((e) => env.DB.prepare(
+      'INSERT INTO preferences (project_id,person_id,day,shift,unavailable,updated_at) VALUES (?,?,?,?,?,?)')
+      .bind(state.project.id, personId, e.day, e.unavailable ? null : (e.shift ?? null), e.unavailable ? 1 : 0, now()))]
+  if (env.DB.batch) await env.DB.batch(stmts)
+  else for (const s of stmts) await s.run()
 }
 
 async function handlePublic(req: Request, env: Env, seg: string[], body: any): Promise<Response> {
   const token = seg[2]
+  const ip = req.headers.get('cf-connecting-ip') ?? 'unknown'
+  const action0 = seg[3] ?? 'info'
+  const limits: Record<string, number> = { autocomplete: 90, identify: 90, submit: 40, 'add-me': 12, info: 240 }
+  if (rateLimited(`${ip}|${token}|${action0}`, limits[action0] ?? 90))
+    return err('rate_limited', 'طلبات كتير بسرعة. استنى دقيقة وجرّب تاني — اختياراتك محفوظة.', 429)
   const room = await one(env, 'SELECT * FROM rooms WHERE share_token=?', token)
   if (!room || room.status === 'archived') return err('not_found', 'اللينك ده مش شغال. كلّم الأدمن.', 404)
   const project = await one(env, 'SELECT * FROM projects WHERE room_id=? ORDER BY month DESC LIMIT 1', room.id)
@@ -570,8 +635,9 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
       roomName: room.name, month: project?.month ?? null,
       monthLabel: project ? `${monthLabelOf(project.month)} ${project.month.slice(0, 4)}` : null,
       status: project?.status ?? 'none', closed, intakeClosesAt: project?.intake_closes_at ?? null,
-      cfg: { shiftTypes: cfg.shiftTypes, shiftHours: cfg.shiftHours, quotas: cfg.quotas,
-        maxShiftsPer7Days: cfg.maxShiftsPer7Days, maxUnavailableDays: cfg.maxUnavailableDays, daily: cfg.daily },
+      cfg: { shiftTypes: cfg.shiftTypes, shiftHours: cfg.shiftHours, quotas: cfg.quotas, shifts: cfg.shifts,
+        maxShiftsPer7Days: cfg.maxShiftsPer7Days, maxConsecutiveDaysOff: cfg.maxConsecutiveDaysOff,
+        maxUnavailableDays: cfg.maxUnavailableDays, daily: cfg.daily, allowEdits: cfg.intake.allowEdits },
       daysInMonth: project ? daysInMonthOf(project.month) : 31,
     })
   }
@@ -602,11 +668,12 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     }
     if (!person) return { error: err('R-15', 'الاسم اللي كتبته مش مطابق للاسم اللي في الكشف. اكتب اسمك بالثلاثي زي الكلية، ولو الاسم مكتوب غلط في الكشف كلّم الأدمن.', 422) }
     const sub = state.submissions.find((s: any) => s.person_id === person!.id)
+    // First submission needs NO code. Editing an existing submission needs
+    // the edit code issued after that first submission (user, 2026-12-17).
     if (sub) {
-      const codeOk = body.editCode && (await sha256(String(body.editCode).toUpperCase())) === sub.edit_code_hash
-      const phoneOk = body.phone && person.phone && String(body.phone).replace(/\D/g, '') === String(person.phone).replace(/\D/g, '')
-      if (!codeOk && !phoneOk)
-        return { error: err('need_code', 'إنت مسجّل قبل كده. اكتب كود التعديل، أو نفس رقم الموبايل اللي سجّلت بيه.', 401) }
+      const codeOk = body.editCode &&
+        (await sha256(String(body.editCode).trim().toUpperCase())) === sub.edit_code_hash
+      if (!codeOk) return { person, sub, needsCode: true }
     }
     return { person, sub }
   }
@@ -615,12 +682,14 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const r: any = await identify()
     if (r.error) return r.error
     if (r.candidates) return json({ candidates: r.candidates })
+    if (r.needsCode) return json({ needsCode: true, person: { id: r.person.id, name: r.person.fullName },
+      message: 'إنت مسجّل قبل كده. اكتب كود التعديل اللي طلعلك بعد التسجيل عشان تشوف رغبتك وتعدّلها. نسيته؟ كلّم أدمن الغرفة يجيبهولك.' })
     const counts: Record<string, number> = {}
     for (const p of state.prefs) if (p.shift && !p.unavailable) counts[`${p.day}|${p.shift}`] = (counts[`${p.day}|${p.shift}`] ?? 0) + 1
     const published = project.status === 'published'
     const mine = state.assignments.filter((a: AssignCell) => a.personId === r.person.id)
     const myPrefs = state.prefs.filter((p: PrefCell) => p.personId === r.person.id)
-    const ful = fulfilment([r.person], state.prefs, state.assignments, new Set(submittedAt.keys()))[0]
+    const ful = fulfilment([r.person], state.prefs, state.assignments, new Set(submittedAt.keys()), cfg.bands)[0]
     return json({
       person: { id: r.person.id, name: r.person.fullName },
       entries: myPrefs.map((p: PrefCell) => ({ day: p.day, shift: p.shift ?? undefined, unavailable: !!p.unavailable })),
@@ -636,6 +705,10 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const r: any = await identify()
     if (r.error) return r.error
     if (r.candidates) return json({ candidates: r.candidates }, 409)
+    if (r.needsCode)
+      return err('need_code', 'التعديل محتاج كود التعديل اللي طلعلك بعد التسجيل. نسيته؟ كلّم أدمن الغرفة.', 401)
+    if (r.sub && cfg.intake.allowEdits === false)
+      return err('edits_closed', 'إنت سجّلت خلاص، والتعديل مقفول في الغرفة دي. لو محتاج تعديل كلّم الأدمن.', 422)
     const person: Person = r.person
     const entries: DayEntry[] = (body.entries ?? []).map((e: any) => ({
       day: Number(e.day), shift: e.shift, unavailable: !!e.unavailable }))
@@ -658,9 +731,9 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const isNew = !r.sub
     let editCode: string | null = null
     if (isNew) {
-      editCode = `K-${person.code.replace(/\D/g, '')}-${rand(2)}`
-      await run(env, 'INSERT INTO submissions (id,room_id,project_id,person_id,edit_code_hash,submitted_at,updated_at) VALUES (?,?,?,?,?,?,?)',
-        uid(), room.id, project.id, person.id, await sha256(editCode), now(), now())
+      editCode = `K-${person.code.replace(/\D/g, '')}-${rand(4)}`
+      await run(env, 'INSERT INTO submissions (id,room_id,project_id,person_id,edit_code_hash,edit_code,submitted_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+        uid(), room.id, project.id, person.id, await sha256(editCode), editCode, now(), now())
       if (body.phone) await run(env, 'UPDATE people SET phone=? WHERE id=?', body.phone, person.id)
     } else {
       // R-18: submitted_at (priority rank) never changes on edit
@@ -681,13 +754,14 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
       const total = fresh.prefs.filter((p: PrefCell) => p.day === e.day && p.shift === e.shift && !p.unavailable).length
       if (rk.atRisk)
         warnings.push({ code: 'R-13', severity: 'warn', day: e.day,
-          message: `ال${SHIFT_AR[e.shift]} يوم ${e.day} اتملى قبلك (إنت رقم ${rk.rank} من ${rk.cap}). رغبتك اتسجلت، بس احتمال كبير يتغيّرلك اليوم ده.` })
+          message: `ال${shiftName(cfg, e.shift)} يوم ${e.day} اتملى قبلك (إنت رقم ${rk.rank} من ${rk.cap}). رغبتك اتسجلت، بس احتمال كبير يتغيّرلك اليوم ده.` })
       else if (total >= rk.cap)
         warnings.push({ code: 'R-13', severity: 'warn', day: e.day,
-          message: `ال${SHIFT_AR[e.shift]} يوم ${e.day} اتملى (${total} من ${rk.cap})، بس إنت سابق اللي سجّلوا بعده، فاليوم ليك لحد دلوقتي.` })
+          message: `ال${shiftName(cfg, e.shift)} يوم ${e.day} اتملى (${total} من ${rk.cap})، بس إنت سابق اللي سجّلوا بعده، فاليوم ليك لحد دلوقتي.` })
     }
     return json({ ok: true, editCode, warnings,
-      message: editCode ? `اتسجلت. كودك للتعديل: ${editCode}. تقدر تعدّل لحد قفل التسجيل.` : 'رغبتك اتعدّلت ووصلت.' })
+      message: isNew ? 'اتسجلت ✓ ده كود التعديل بتاعك — احتفظ بيه (صوّره أو انسخه)، هتحتاجه لو عايز تعدّل رغبتك.'
+        : 'رغبتك اتعدّلت ووصلت ✓ ترتيبك الأصلي في الأولوية زي ما هو.' })
   }
   return err('not_found', 'مش موجود.', 404)
 }
@@ -716,6 +790,6 @@ export default {
       try { return await handleApi(req, env, url) }
       catch (e: any) { return err('server', 'حصلت مشكلة في السيرفر: ' + (e?.message ?? e), 500) }
     }
-    return new Response(await appHtml(env), { headers: { 'content-type': 'text/html; charset=utf-8' } })
+    return new Response(await appHtml(env), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60, stale-while-revalidate=300' } })
   },
 }
