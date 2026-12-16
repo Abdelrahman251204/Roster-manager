@@ -7,3 +7,4 @@ dist/
 !.env.example
 *.tsbuildinfo
 dist-single.html
+dist-worker.js

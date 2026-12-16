@@ -24,6 +24,7 @@ export interface Violation {
   code: string
   severity: 'block' | 'warn'
   day?: number
+  personId?: string
   message: string
 }
 
@@ -124,3 +125,122 @@ export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): 
 }
 
 export const blocking = (v: Violation[]) => v.filter((x) => x.severity === 'block')
+
+// ---- Build rules (PRD §8.2) -------------------------------------------------
+export interface BuildPerson {
+  id: string; fullName: string; protected?: boolean; excluded?: boolean
+  mirrorOf?: string | null; mirrorTolerance?: number
+}
+export interface BuildCell { personId: string; day: number; shift: Shift; department?: string | null }
+export interface BuildConfig extends RoomRulesConfig {
+  daily: Partial<Record<Shift, { min: number; max: number }>>
+  disabledRules?: string[]
+}
+
+/** Difference in shifts between two people's assignment sets (R-16/R-24). */
+export function mirrorDiff(a: BuildCell[], b: BuildCell[]): number {
+  const ma = new Map(a.map((c) => [c.day, c.shift]))
+  const mb = new Map(b.map((c) => [c.day, c.shift]))
+  let diff = 0
+  for (const d of new Set([...ma.keys(), ...mb.keys()])) if (ma.get(d) !== mb.get(d)) diff++
+  return diff
+}
+
+export function validateAssignments(
+  people: BuildPerson[],
+  assignments: BuildCell[],
+  prefs: Array<{ personId: string; day: number; shift?: Shift | null; unavailable?: boolean }>,
+  cfg: BuildConfig,
+  opts: { firstDayLock?: Record<string, Shift | null> | null; checkCoverage?: boolean } = {},
+): Violation[] {
+  const out: Violation[] = []
+  const disabled = new Set(cfg.disabledRules ?? [])
+  const push = (v: Violation) => { if (!disabled.has(v.code)) out.push(v) }
+  const byPerson = new Map<string, BuildCell[]>()
+  for (const a of assignments) {
+    if (!byPerson.has(a.personId)) byPerson.set(a.personId, [])
+    byPerson.get(a.personId)!.push(a)
+  }
+  const prefMap = new Map(prefs.map((p) => [`${p.personId}|${p.day}`, p]))
+  const nameOf = (id: string) => people.find((p) => p.id === id)?.fullName ?? id
+
+  for (const person of people) {
+    const mine = byPerson.get(person.id) ?? []
+    if (person.excluded && mine.length)
+      push({ code: 'R-27', severity: 'block', personId: person.id,
+        message: `${person.fullName} موجود في الروستر وهو مشال من الروستر.` })
+    // R-22 exact quota
+    for (const s of cfg.shiftTypes) {
+      const quota = cfg.quotas[s]
+      if (quota == null || person.excluded) continue
+      const n = mine.filter((c) => c.shift === s).length
+      if (n !== quota)
+        push({ code: 'R-22', severity: 'block', personId: person.id,
+          message: `${person.fullName} ${n < quota ? 'ناقص' : 'زايد'}: ${n} من ${quota} ${SHIFT_AR[s]}.` })
+    }
+    // R-31: R-01/R-02/R-05 re-checked on assignments
+    for (const v of validatePreferences(mine.map((c) => ({ day: c.day, shift: c.shift })),
+      { ...cfg, quotas: {} })) {
+      if (['R-01', 'R-02', 'R-05'].includes(v.code))
+        push({ code: 'R-31', severity: 'block', personId: person.id, day: v.day,
+          message: `${person.fullName}: ${v.message}` })
+    }
+    // R-28 can't-attend never assigned; R-23 protected untouched
+    let changedProtected = 0
+    for (const c of mine) {
+      const pref = prefMap.get(`${person.id}|${c.day}`)
+      if (pref?.unavailable)
+        push({ code: 'R-28', severity: 'block', personId: person.id, day: c.day,
+          message: `${person.fullName} عامل يوم ${c.day} «مش متاح» وهو متعيّن له. شيل الشيفت.` })
+      if (person.protected && pref?.shift !== c.shift) changedProtected++
+    }
+    if (person.protected) {
+      const prefDays = prefs.filter((p) => p.personId === person.id && p.shift && !p.unavailable)
+      const missing = prefDays.filter((p) => !mine.some((c) => c.day === p.day && c.shift === p.shift)).length
+      const changed = Math.max(changedProtected, missing)
+      if (changed > 0)
+        push({ code: 'R-23', severity: 'block', personId: person.id,
+          message: `رغبة ${person.fullName} اتغيّرت في ${changed} أيام. ده ممنوع إلا لو إنت قلته.` })
+    }
+    // R-25 one room/department per day (duplicate day cells)
+    const seen = new Set<number>()
+    for (const c of mine) {
+      if (seen.has(c.day))
+        push({ code: 'R-25', severity: 'block', personId: person.id, day: c.day,
+          message: `${person.fullName} متعيّن يوم ${c.day} في مكانين.` })
+      seen.add(c.day)
+    }
+    // R-26 first day lock
+    if (opts.firstDayLock && person.id in opts.firstDayLock) {
+      const locked = opts.firstDayLock[person.id]
+      const actual = mine.find((c) => c.day === 1)?.shift ?? null
+      if (locked !== actual)
+        push({ code: 'R-26', severity: 'block', personId: person.id, day: 1,
+          message: `يوم 1 عند ${person.fullName} مقفول زي ما اتسلّم، والتعديل محتاج تأكيد صريح.` })
+    }
+  }
+  // R-24 mirror tolerance
+  for (const person of people) {
+    if (!person.mirrorOf) continue
+    const diff = mirrorDiff(byPerson.get(person.id) ?? [], byPerson.get(person.mirrorOf) ?? [])
+    const tol = person.mirrorTolerance ?? 2
+    if (diff > tol)
+      push({ code: 'R-24', severity: 'block', personId: person.id,
+        message: `${person.fullName} و${nameOf(person.mirrorOf)} فرقهم ${diff} شيفتات والمسموح ${tol}.` })
+  }
+  // R-20/R-21 coverage
+  if (opts.checkCoverage !== false) {
+    for (let day = 1; day <= cfg.daysInMonth; day++) for (const s of cfg.shiftTypes) {
+      const range = cfg.daily[s]
+      if (!range) continue
+      const n = assignments.filter((a) => a.day === day && a.shift === s).length
+      if (n < range.min)
+        push({ code: 'R-20', severity: 'block', day,
+          message: `ال${SHIFT_AR[s]} يوم ${day} فيه ${n} والحد الأدنى ${range.min}.` })
+      if (n > range.max)
+        push({ code: 'R-21', severity: 'block', day,
+          message: `ال${SHIFT_AR[s]} يوم ${day} فيه ${n} والحد الأقصى ${range.max}. شيل واحد.` })
+    }
+  }
+  return out
+}

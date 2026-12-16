@@ -1,4 +1,7 @@
--- Roster Manager D1 schema v1 (from PRD §5-§6). Not applied yet.
+-- Roster Manager D1 schema v1 (from PRD §5-§6). Applied by the Worker on
+-- first request (CREATE TABLE IF NOT EXISTS). Live DB is D1 database
+-- `roster-manager`; Supabase mirror schema in supabase/migrations/001_init.sql
+-- (see README for why: MCP grant lacks secrets:read, so no key for Worker).
 -- Config that the owner edits per room (shift types, quotas, coverage, rules)
 -- lives as JSON on rooms, snapshotted onto projects at creation so mid-month
 -- edits never silently change a live intake.
@@ -132,3 +135,26 @@ CREATE INDEX IF NOT EXISTS idx_people_room ON people(room_id);
 CREATE INDEX IF NOT EXISTS idx_pref_project ON preferences(project_id);
 CREATE INDEX IF NOT EXISTS idx_assign_project ON assignments(project_id);
 CREATE INDEX IF NOT EXISTS idx_audit_room ON audit_log(room_id, created_at);
+
+CREATE TABLE IF NOT EXISTS room_viewers (
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  account_id TEXT NOT NULL REFERENCES accounts(id),
+  PRIMARY KEY (room_id, account_id)
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  project_id TEXT REFERENCES projects(id),
+  kind TEXT NOT NULL,                        -- rule_change | publish
+  payload_json TEXT NOT NULL,
+  requested_by TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',    -- pending|approved|rejected
+  decided_by TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS app_assets (
+  idx INTEGER PRIMARY KEY,
+  chunk TEXT NOT NULL
+);

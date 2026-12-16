@@ -1,36 +1,73 @@
-# Roster Manager
+# Roster Manager — Shift Preferences & Roster
 
-New webapp environment, isolated from Icura ECG and Rally EIM.
+Arabic RTL, phone-first roster web app for hospital shift groups ("rooms"),
+built to PRD v1.0 (`docs/PRD.md`, plan + gap defaults in `docs/BUILD_PLAN.md`).
+Live: https://roster-manager.icura-ecg.workers.dev/
+(`icura-ecg` is the Cloudflare account subdomain, not the Icura project.)
 
-## Stack (same proven setup as Rally EIM)
-- Frontend: React 19 + Vite 6 + TypeScript (`src/`)
-- Backend: Cloudflare Worker `roster-manager` (`worker/index.js`), JSON API under `/api/`
-- Database: separate Supabase project `roster-manager` (eu-west-1, ref `rxjpczmndjusadbwkhid`, https://rxjpczmndjusadbwkhid.supabase.co), ACTIVE_HEALTHY, public schema empty
-- `worker/schema.sql` is the earlier D1 draft, kept as schema reference only
-- Live URL: https://roster-manager.icura-ecg.workers.dev/ (deployed 2026-12-16, `/api/health` verified 200)
-  (`icura-ecg` is the Cloudflare account subdomain, not the Icura project)
+## How it works
+- **Owner** signs up first (first account = owner), creates rooms (name,
+  shifts/quotas/coverage/rules per room, JSON name list), opens a month.
+- Each room has a **share link** (`/r/<token>`): people type their full name
+  (autocomplete after 3+ chars, matches only) + mobile, pick days on the
+  month grid, mark at most 3 «مش متاح». Rules R-01…R-18 refuse invalid plans
+  inside the form with the PRD's exact Arabic messages, and the Worker
+  re-validates everything server-side. Priority is by first submission
+  (R-18); edits keep the original rank; edit code + name/mobile fallback.
+- **Builder**: feasibility pre-flight (R-29), deterministic auto-build
+  (hard rules > coverage > exact quota > fewest changed preferences),
+  manual grid edits with live coverage/violations, exceptions with written
+  reason (owner only), publish (room-admin publish/rule changes need owner
+  approval). Rotation departments assigned after shifts.
+- **Artefacts**: XLSX export (5 sheets, red changed cells) + import with
+  template/name/cell validation, diff report and nothing-saved-on-violations
+  (R-40…R-46); per-person copy-ready messages + CSV (**the app never sends
+  WhatsApp itself**); 3 PDFs (day-by-day, fulfilment, before/after) as
+  print-ready HTML → Save as PDF for correct Arabic shaping.
+- Analytics, people management (protect/mirror/exclude), room admins +
+  viewers with server-side room isolation, audit log.
 
-## Run locally
+## Architecture / security decision
+- **Worker-API only**: the Cloudflare Worker (`worker/index.ts`, bundled with
+  esbuild) is the sole backend and sole database client. Browsers never talk
+  to the database; no database key ships in the frontend or this (public)
+  repo. Shared pure modules in `src/` (rules, domain, builder, xlsx,
+  messages, pdf) run in browser, Worker and tests.
+- **Live database: Cloudflare D1** `roster-manager`
+  (id `9b3fce65-e40c-4e37-8d12-957fb75808c3`, binding `DB`); schema in
+  `worker/schema.sql`, applied by the Worker on first request.
+- **Supabase**: project `roster-manager` (ref `rxjpczmndjusadbwkhid`,
+  eu-west-1) has the same schema + RLS applied
+  (`supabase/migrations/001_init.sql`, 15 tables, RLS on all). It is **not**
+  the live store yet for one concrete reason: the Supabase MCP grant lacks
+  the `secrets:read` scope, so `get_publishable_keys` returns 403 and the
+  Worker cannot obtain a key (verified 2026-12-16; PostgREST without a key
+  returns 401). Once the owner reconnects Supabase with `secrets:read` (or
+  supplies the publishable key via secure entry), switching is a PostgREST
+  adapter + Worker secret binding; API/UI/rules stay identical. The key must
+  only ever live in that secret binding — RLS policies assume the Worker is
+  the gatekeeper, so an exposed key must be rotated immediately.
+- Phone numbers are never exported. Public link shows no roster, no other
+  people's preferences, no aggregate counts before identification.
+
+## Run / test / deploy
 ```bash
 npm install
-npm run dev        # frontend dev server
-npm run build      # typecheck + production build into dist/
-npm run preview    # preview the production build
+npm test            # rules + domain + builder + artefacts acceptance suites
+npm run build       # typecheck + production build
+python3 scripts/deploy.py   # build, bundle worker, deploy roster-manager only
 ```
 
-## Status
-- [x] Project scaffold + dependencies
-- [x] Build verified
-- [x] Worker with `/api/health`
-- [x] Supabase project created (schema not applied yet)
-- [x] GitHub repository: https://github.com/Abdelrahman251204/Roster-manager (public, owner-approved)
-- [x] First deploy to Cloudflare (`scripts/deploy.py`)
-- [x] PRD received (v1.0, 16 Dec 2026) — `docs/PRD.md`, plan in `docs/BUILD_PLAN.md`
-- [x] Intake rule engine core + acceptance tests (`src/rules.ts`)
-- [x] Full D1 schema drafted (`worker/schema.sql`, not applied)
-- [ ] Phase 1 build: auth, rooms, share-link intake
+## Status (2026-12-16)
+- [x] Whole PRD built: auth/roles, rooms + share-link intake, builder,
+      XLSX round trip, messages + CSV, 3 PDFs, analytics, rotation,
+      room admins/viewers + approvals, audit
+- [x] Supabase schema + RLS applied (live store on D1, see above)
+- [x] GitHub: https://github.com/Abdelrahman251204/Roster-manager (public, owner-approved)
+- [x] Deployed to Cloudflare Worker `roster-manager`
+- [ ] Supabase as live store (blocked on `secrets:read` reconnect)
 
 ## Isolation rules
-- Own folder (`~/workspace/roster-manager/`), own Worker, own Supabase project.
+- Own folder, own Worker, own D1, own Supabase project.
 - Never edit or redeploy `icura-ecg` or `rally-eim` from here.
 - No secrets in the repo; local values go in `.env` (git-ignored).

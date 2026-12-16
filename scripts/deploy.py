@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Deploy Roster Manager to its own Cloudflare Worker (roster-manager).
 
-Builds the frontend, inlines it into one HTML file, gzips + base64-encodes it
-into worker/index.js, and uploads via the Muse Cloudflare connector CLI.
-Never touches the icura-ecg or rally-eim workers.
+Builds the frontend, inlines it into one HTML file, bundles worker/index.ts
+(esbuild, schema.sql as text), gzips + base64-encodes the HTML into the
+bundle placeholder (must appear exactly once), and uploads via the Muse
+Cloudflare connector CLI with bindings: SUPABASE_URL (plain text) and DB
+(D1 database roster-manager). Never touches icura-ecg or rally-eim.
 """
 import base64
 import gzip
@@ -14,6 +16,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+D1_ID = "9b3fce65-e40c-4e37-8d12-957fb75808c3"  # D1 database `roster-manager`
 
 
 def main() -> int:
@@ -26,12 +29,51 @@ def main() -> int:
     html = re.sub(r'<link[^>]*href="[^"]*"[^>]*>',
                   lambda m: f"<style>{css}</style>", html)
     (ROOT / "dist-single.html").write_text(html)
+    subprocess.run(
+        [str(ROOT / "node_modules/.bin/esbuild"), "worker/index.ts", "--bundle",
+         "--format=esm", "--platform=neutral", "--loader:.sql=text", "--minify",
+         "--outfile=dist-worker.js"],
+        cwd=ROOT, check=True)
+    worker = (ROOT / "dist-worker.js").read_text()
+    assert worker.count("__HTML_GZ_B64__") == 1, "placeholder must appear exactly once"
+    # HTML goes to D1 app_assets in chunks: bundle + HTML together exceed the
+    # deploy CLI single-argument limit. Worker reads it back at runtime.
     payload = base64.b64encode(gzip.compress(html.encode(), 9)).decode()
-    worker = (ROOT / "worker/index.js").read_text().replace("__HTML_GZ_B64__", payload)
+    chunks = [payload[i:i + 60000] for i in range(0, len(payload), 60000)]
+    upload_code = """
+async () => {
+  const chunks = %s;
+  const q = async (sql, params) => cloudflare.request({ method: "POST",
+    path: `/accounts/${accountId}/d1/database/%s/query`, body: { sql, params } });
+  await q("CREATE TABLE IF NOT EXISTS app_assets (idx INTEGER PRIMARY KEY, chunk TEXT NOT NULL)", []);
+  await q("DELETE FROM app_assets", []);
+  for (let i = 0; i < chunks.length; i++)
+    await q("INSERT INTO app_assets (idx, chunk) VALUES (?, ?)", [i, chunks[i]]);
+  return { chunks: chunks.length };
+}
+""" % (json.dumps(chunks), D1_ID)
+    # one execute call per chunk keeps every argument well under the limit
+    for i, chunk in enumerate(chunks):
+        code_i = upload_code.replace(json.dumps(chunks), json.dumps([chunk]))
+        if i > 0:
+            code_i = code_i.replace('await q("DELETE FROM app_assets", []);', '')
+        code_i = code_i.replace('for (let i = 0; i < chunks.length; i++)',
+                                f'for (let i = {i}; i < {i} + chunks.length; i++)')
+        code_i = code_i.replace('[i, chunks[i]]', f'[i, chunks[i - {i}]]')
+        r = subprocess.run(["/opt/hatch/bin/cloudflare", "execute", "--arguments-json",
+                            json.dumps({"code": code_i})], capture_output=True, text=True)
+        print("html chunk", i, r.stdout[:400])
+        if r.returncode != 0:
+            print(r.stderr[:1000], file=sys.stderr)
+            return r.returncode
+    worker = worker.replace("__HTML_GZ_B64__", "")
     code = """
 async () => {
   const workerCode = %s;
-  const metadata = { main_module: "worker.js", compatibility_date: "2026-12-01", bindings: [{ type: "plain_text", name: "SUPABASE_URL", text: "https://rxjpczmndjusadbwkhid.supabase.co" }] };
+  const metadata = { main_module: "worker.js", compatibility_date: "2026-12-01", bindings: [
+    { type: "plain_text", name: "SUPABASE_URL", text: "https://rxjpczmndjusadbwkhid.supabase.co" },
+    { type: "d1", name: "DB", id: "%s" },
+  ] };
   const form = new FormData();
   form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
   form.append("worker.js", new Blob([workerCode], { type: "application/javascript+module" }), "worker.js");
@@ -39,7 +81,7 @@ async () => {
   const sub = await cloudflare.request({ method: "POST", path: `/accounts/${accountId}/workers/scripts/roster-manager/subdomain`, body: { enabled: true } });
   return { put_success: put.success, script_id: put.result && put.result.id, subdomain_success: sub.success };
 }
-""" % json.dumps(worker)
+""" % (json.dumps(worker), D1_ID)
     p = subprocess.run(
         ["/opt/hatch/bin/cloudflare", "execute", "--arguments-json", json.dumps({"code": code})],
         capture_output=True, text=True)
