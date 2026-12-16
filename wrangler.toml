@@ -1,0 +1,13 @@
+# Separate Worker — does not touch icura-ecg or rally-eim.
+name = "roster-manager"
+main = "worker/index.js"
+compatibility_date = "2026-12-01"
+
+# Uncomment after the D1 database is provisioned (needs your approval card):
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "roster-manager"
+# database_id = "<filled-in-at-provisioning>"
+
+[vars]
+SUPABASE_URL = "https://rxjpczmndjusadbwkhid.supabase.co"
