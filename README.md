@@ -92,6 +92,7 @@ npm test            # rules + domain + builder + artefacts + custom-settings sui
 npm run load-test   # local scale harness: 46-person rush + 200-person room (no live data)
 npm run build       # typecheck + production build
 python3 scripts/deploy.py   # build, bundle worker, deploy roster-manager only
+python3 scripts/seed-groups.py  # load group pre-seeds from gitignored seeds/groups.local.json into D1
 ```
 
 ## Status (2026-12-16)
@@ -107,3 +108,6 @@ python3 scripts/deploy.py   # build, bundle worker, deploy roster-manager only
 - Own folder, own Worker, own D1, own Supabase project.
 - Never edit or redeploy `icura-ecg` or `rally-eim` from here.
 - No secrets in the repo; local values go in `.env` (git-ignored).
+- Group pre-seeds: people's names live only in D1 `group_seeds` + gitignored
+  `seeds/groups.local.json`; owner-only `/api/seeds` (counts only), wizard
+  picks a group -> room named after it with its people. Never commit names.

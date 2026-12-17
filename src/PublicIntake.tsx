@@ -8,6 +8,7 @@ import { validatePreferences, blocking } from './rules.ts'
 import type { DayEntry, Shift } from './rules.ts'
 import { WEEKDAYS_AR, weekdayOf, shiftName, shiftColor } from './domain.ts'
 import { Icon, LogoMark, ThemeIcon } from './icons.tsx'
+import StudentDemo from './StudentDemo.tsx'
 const hoursLabel = (s: any) => s ? `${s.start}–${s.end}${s.end <= s.start ? ' تاني يوم' : ''}` : ''
 
 export default function PublicIntake({ shareToken, theme, toggleTheme }:
@@ -30,6 +31,11 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   const [published, setPublished] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const [alreadySubmitted, setAlreadySubmitted] = useState(false)
+  const [showDemo, setShowDemo] = useState(false)
+  const maybeDemo = () => {
+    if (!localStorage.getItem('roster_demo_seen')) setShowDemo(true)
+  }
+  const closeDemo = () => { localStorage.setItem('roster_demo_seen', '1'); setShowDemo(false) }
   const searchTimer = useRef<any>(null)
 
   useEffect(() => {
@@ -77,6 +83,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
       setNeedsCode(false)
       setPerson(r.person)
       setAlreadySubmitted(!!r.submitted)
+      if (!r.published) maybeDemo()
       localStorage.setItem(`roster_name_${shareToken}`, r.person.name)
       const draft = localStorage.getItem(`roster_draft_${shareToken}_${r.person.id}`)
       const serverEntries: DayEntry[] = r.entries ?? []
@@ -98,6 +105,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
       setNeedsCode(false)
       setPerson(r.person)
       setAlreadySubmitted(!!r.submitted)
+      if (!r.published) maybeDemo()
       localStorage.setItem(`roster_name_${shareToken}`, r.person.name)
       const draft = localStorage.getItem(`roster_draft_${shareToken}_${r.person.id}`)
       const serverEntries: DayEntry[] = r.entries ?? []
@@ -275,7 +283,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
 
         {person && !published?.published && !result && (
           <>
-            <h2>أهلًا {person.name} — اختار أيامك</h2>
+            <div className="card-head"><h2 style={{ margin: 0 }}>أهلًا {person.name} — اختار أيامك</h2>
+              <button className="btn small secondary" onClick={() => setShowDemo(true)}>إزاي أسجّل؟</button></div>
             {person.unlisted && <div className="msg warn">انت مش موجود في القائمة — رغبتك هتتسجل عادي
               وهتبان عند الأدمن مميّزة «مش في القائمة» لحد ما يعتمدك.</div>}
             {alreadySubmitted && <div className="msg ok">إنت مسجّل قبل كده، ودي رغبتك الحالية.
@@ -361,6 +370,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
           <li>أي مشكلة تانية: كلّم أدمن الغرفة.</li>
         </ul></details>
 
+      {showDemo && person && <StudentDemo onClose={closeDemo} />}
       {dayOpen != null && (
         <>
           <div className="scrim" onClick={() => setDayOpen(null)} />

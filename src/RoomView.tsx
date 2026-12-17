@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, copyText, download, token, toast } from './api.ts'
 import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
+import ExcludePicker from './ExcludePicker.tsx'
+import { matchNameQuery } from './domain.ts'
 import { shareLink } from './App.tsx'
 import { statusAr } from './App.tsx'
 import { Icon, ThemeIcon } from './icons.tsx'
@@ -423,6 +425,11 @@ function People({ data, state, roomId, write, owner, act }: any) {
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState('all')
   const [showAll, setShowAll] = useState(false)
+  const [seeds, setSeeds] = useState<Array<{ id: string; name: string; people: number }>>([])
+  useEffect(() => {
+    if (owner && data.people.length === 0)
+      api('/api/seeds').then((r) => setSeeds(r.seeds ?? [])).catch(() => {})
+  }, [])
   const [editing, setEditing] = useState<string | null>(null)
   const [editForm, setEditForm] = useState({ fullName: '', phone: '' })
   const people: Person[] = data.people
@@ -446,7 +453,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
     <>
       <div className="card">
         <div className="card-head">
-          <h2>الناس ({people.filter((p) => p.reviewStatus !== 'merged').length})</h2>
+          <h2>الناس ({people.filter((p) => !p.excluded && p.reviewStatus !== 'merged' && p.reviewStatus !== 'rejected').length} في الغرفة{people.some((p) => p.excluded && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged') ? ` · ${people.filter((p) => p.excluded && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged').length} مستبعد` : ''})</h2>
           <button className="btn small secondary" onClick={exportCsv}>
             <Icon name="download" size={16} /> صدّر القائمة CSV</button>
         </div>
@@ -546,6 +553,60 @@ function People({ data, state, roomId, write, owner, act }: any) {
         <p className="small">المحمي: البناء ما يغيّرش رغبته أبدًا. المستبعد: ما يرجعش للروستر تلقائيًا.
           أرقام الموبايل ما بتطلعش في أي ملف بيتنشر.</p>
       </div>
+      {owner && people.length === 0 && seeds.length > 0 && <div className="card">
+        <h2>ابدأ من جروب جاهز</h2>
+        <p className="sub">الغرفة لسه فاضية — اختار جروب وهنحط ناسه كلهم هنا على طول.</p>
+        <div className="preset-row">
+          {seeds.map((x) => (
+            <button key={x.id} type="button" className="preset"
+              onClick={() => act(() => api(`/api/rooms/${roomId}/apply-seed`, { body: { seedId: x.id } }),
+                `اتحط جروب «${x.name}» (${x.people} شخص) في الغرفة.`)}>
+              <b>{x.name}</b><span>{x.people} شخص في القائمة</span></button>
+          ))}
+        </div>
+      </div>}
+      {write && <div className="card">
+        <h2>استبعاد طلبة نقلوا أو سابوا المكان</h2>
+        <p className="sub">المستبعد بيتنقص من عدد طلبة الغرفة والتغطية والبناء، وما يقدرش يسجّل من اللينك.
+          تاريخه محفوظ وتقدر ترجّعه أي وقت — ده مش حذف.</p>
+        <ExcludePicker
+          suggest={async (q) => matchNameQuery(
+            people.filter((p) => !p.excluded && p.reviewStatus !== 'merged' && p.reviewStatus !== 'rejected')
+              .map((p) => p.fullName), q)}
+          excluded={people.filter((p) => p.excluded && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged')
+            .map((p) => p.fullName)}
+          onExclude={(n) => {
+            const person = people.find((p) => p.fullName === n)
+            if (person) act(async () => {
+              const r = await api(`/api/rooms/${roomId}/people/${person.id}`,
+                { method: 'PATCH', body: { excluded: true, excludeReason: 'نقل / ساب المكان' } })
+              if (r.warning) toast(r.warning, 'warn')
+              return r
+            }, `${n} اتستبعد — عدد طلبة الغرفة نقص.`)
+          }}
+          onRestore={(n) => {
+            const person = people.find((p) => p.fullName === n)
+            if (person) act(() => api(`/api/rooms/${roomId}/people/${person.id}`,
+              { method: 'PATCH', body: { excluded: false } }), `${n} رجع للغرفة.`)
+          }} />
+        {people.filter((p) => p.excluded && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged').length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <b>المستبعدين</b>
+            {people.filter((p) => p.excluded && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged').map((p) => (
+              <div key={p.id} className="person-row" style={{ opacity: .7 }}>
+                <div className="person-main"><b>{p.fullName}</b>{' '}
+                  <span className="badge grey">مستبعد</span>
+                  <div className="small">{p.excludeReason ?? 'نقل / ساب المكان'}</div></div>
+                <div className="person-actions">
+                  <button className="btn small secondary" onClick={() =>
+                    act(() => api(`/api/rooms/${roomId}/people/${p.id}`,
+                      { method: 'PATCH', body: { excluded: false } }), `${p.fullName} رجع للغرفة.`)}>رجّع</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>}
       {write && <div className="card">
         <h2>ضيف ناس للقائمة</h2>
         <NamesInput value={names} onChange={setNames} />

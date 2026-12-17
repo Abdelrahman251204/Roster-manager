@@ -393,3 +393,34 @@ details.help li{line-height:1.95}
   th,td{padding:9px 6px}
   .room-head{padding:16px}
 }
+
+/* exclude picker + student demo (2026-12-17) */
+.exclude-picker{margin:var(--sp3) 0}
+.chip-row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.exclude-chip{display:inline-flex;align-items:center;gap:8px;background:var(--badbg);color:var(--bad);
+  border:1px solid var(--bad);border-radius:99px;padding:6px 8px 6px 14px;font-weight:700;font-size:14px}
+.exclude-chip button{border:0;background:var(--card);color:var(--text);border-radius:99px;
+  min-height:34px;padding:4px 12px;font-weight:800;cursor:pointer}
+.demo-scrim{z-index:80}
+.demo-sheet{z-index:81;max-height:92dvh;overflow:auto}
+.demo-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.demo-body{animation:demo-in .3s ease both;text-align:center}
+.demo-body h2{margin:16px 0 8px}
+.demo-body .sub{text-align:right;line-height:1.95}
+@keyframes demo-in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){.demo-body{animation:none}}
+.demo-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;margin:8px 0 4px}
+.demo-cell{border:1px solid var(--line);background:var(--card2);border-radius:14px;
+  padding:8px 2px;min-height:74px;display:flex;flex-direction:column;align-items:center;gap:2px}
+.demo-cell.picked{border-color:var(--accent)}
+.demo-cell .d{font-weight:900;font-size:17px}
+.demo-cell .wd{color:var(--muted);font-size:11px}
+.demo-cell .chip{font-size:10.5px;padding:2px 5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.demo-counters{justify-content:center;margin:18px 0}
+.demo-code{margin:14px 0}
+.demo-welcome{display:flex;flex-direction:column;align-items:center;gap:16px;padding:10px 0 4px}
+.demo-flow{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px;font-weight:800}
+.demo-flow span{background:var(--accent-soft);border:1px solid var(--line);border-radius:99px;padding:8px 14px}
+.demo-flow i{color:var(--muted);font-style:normal}
+@media(max-width:420px){.demo-grid{gap:4px}.demo-cell{min-height:66px;border-radius:11px}
+  .demo-cell .chip{font-size:9.5px;padding:2px 3px}}

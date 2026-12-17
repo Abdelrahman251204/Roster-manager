@@ -3,6 +3,7 @@ import { api, copyText, toast } from './api.ts'
 import PublicIntake from './PublicIntake.tsx'
 import RoomView from './RoomView.tsx'
 import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
+import ExcludePicker from './ExcludePicker.tsx'
 import { Icon, ThemeIcon, LogoMark } from './icons.tsx'
 import {
   defaultConfig, maternityKioskConfig, normalizeConfig, validateConfig, wizardConfig,
@@ -315,8 +316,19 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
   const [error, setError] = useState('')
   const [created, setCreated] = useState<{ id: string; shareToken: string } | null>(null)
   const [openMonthNow, setOpenMonthNow] = useState(true)
+  const [seeds, setSeeds] = useState<Array<{ id: string; name: string; people: number }>>([])
+  const [seedId, setSeedId] = useState('')
+  useEffect(() => { api('/api/seeds').then((r) => setSeeds(r.seeds ?? [])).catch(() => {}) }, [])
+  const seed = seeds.find((x) => x.id === seedId)
+  const [excludedNames, setExcludedNames] = useState<string[]>([])
+  const [excludeReason, setExcludeReason] = useState('نقل / ساب المكان')
+  const pickSeed = (x: { id: string; name: string; people: number }) => {
+    if (seedId === x.id) { setSeedId(''); setExcludedNames([]); return }
+    setSeedId(x.id); setPeopleCount(x.people)
+    if (!name.trim() || seeds.some((y) => y.name === name.trim())) setName(x.name)
+  }
 
-  const effectivePeople = names.length || peopleCount
+  const effectivePeople = seed ? seed.people - excludedNames.length + names.length : (names.length || peopleCount)
   const wiz = useMemo(() => wizardConfig({ ...counts, peopleCount: effectivePeople }),
     [counts, effectivePeople])
   const total = counts.morning + counts.long + counts.night
@@ -328,7 +340,7 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
     if (errs.length) { setError(errs.join('\n')); return }
     setBusy(true)
     try {
-      const r = await api('/api/rooms', { body: { name: name.trim(), names, config: finalCfg } })
+      const r = await api('/api/rooms', { body: { name: name.trim(), names, seedId: seedId || undefined, excludeNames: excludedNames, excludeReason, config: finalCfg } })
       const list = await api('/api/rooms')
       const room = list.rooms.find((x: any) => x.id === r.id)
       if (openMonthNow) {
@@ -372,6 +384,17 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
       {error && <div className="msg err">{error}</div>}
 
       {step === 1 && <>
+        {seeds.length > 0 && <>
+          <h3 style={{ marginTop: 0 }}>ابدأ من جروب جاهز</h3>
+          <p className="sub">اختار الجروب وهنعمل الغرفة باسمه وناسه على طول — أو اكتب اسم جديد تحت واعملها من الصفر.</p>
+          <div className="preset-row">
+            {seeds.map((x) => (
+              <button key={x.id} type="button" className={'preset' + (seedId === x.id ? ' on' : '')}
+                onClick={() => pickSeed(x)} aria-pressed={seedId === x.id}>
+                <b>{x.name}</b><span>{x.people} شخص في القائمة</span></button>
+            ))}
+          </div>
+        </>}
         <label>اسم الغرفة</label>
         <input value={name} autoFocus placeholder="كشك ولادة"
           onChange={(e) => setName(e.target.value)} />
@@ -387,8 +410,18 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
         <h3 style={{ marginTop: 0 }}>ناس الغرفة</h3>
         <p className="sub">الصق الأسماء سطر سطر، أو ارفع ملف JSON، أو تخطّي وضيفهم بعدين.
           وحتى لو حد مش في القائمة، يقدر يسجّل من اللينك وهيبان عندك مميّز «مش في القائمة».</p>
+        {seed && <div className="msg ok">عدد الطلبة من جروب «{seed.name}»: <b>{seed.people} طالب</b>
+          {excludedNames.length > 0 && <> — بعد استبعاد {excludedNames.length} هيبقوا <b>{seed.people - excludedNames.length} طالب</b> في الغرفة</>}
+          {excludedNames.length === 0 && ' هيتحطوا في الغرفة تلقائيًا'}.
+          العدد ده هو اللي التغطية هتتحسب عليه. لو عايز تزود حد مش في القائمة، ضيفه تحت.</div>}
+        {seed && <ExcludePicker
+          suggest={async (q) => (await api(`/api/seeds/${seed.id}/names?q=${encodeURIComponent(q)}`)).names ?? []}
+          excluded={excludedNames}
+          onExclude={(n) => setExcludedNames([...excludedNames, n])}
+          onRestore={(n) => setExcludedNames(excludedNames.filter((x) => x !== n))}
+          reason={excludeReason} setReason={setExcludeReason} />}
         <NamesInput value={names} onChange={setNames} />
-        {!names.length && <>
+        {!seed && !names.length && <>
           <label>تقريبًا كام شخص هيبقوا في الغرفة؟ (عشان نظبط التغطية)</label>
           <div className="stepper-row">
             <div className="meta"><b>عدد الناس التقريبي</b>
@@ -405,7 +438,7 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
         <div className="wizard-nav">
           <button className="btn secondary" onClick={() => setStep(1)}>رجوع</button>
           <button className="btn" onClick={() => setStep(3)}>
-            {names.length ? `اللي بعده: الشيفتات (${names.length} شخص)` : 'تخطّي دلوقتي — اللي بعده: الشيفتات'}</button>
+            {effectivePeople ? `اللي بعده: الشيفتات (${effectivePeople} شخص)` : 'تخطّي دلوقتي — اللي بعده: الشيفتات'}</button>
         </div>
       </>}
 
@@ -429,7 +462,7 @@ function CreateWizard({ rooms, onCancel, onCreated }: {
       {step === 4 && <>
         <h3 style={{ marginTop: 0 }}>كده الغرفة هتتظبط لوحدها</h3>
         <div className="msg ok">{wiz.lines.join('\n')}</div>
-        <p className="small">التغطية اليومية اتحسبت من عدد الناس ({effectivePeople}) × الحصص ÷ أيام الشهر.
+        <p className="small">عدد الطلبة في الغرفة: <b>{effectivePeople}</b>{seed ? ` (من جروب ${seed.name}: ${seed.people}${excludedNames.length ? ` ناقص ${excludedNames.length} مستبعد` : ''})` : ''}. التغطية اليومية اتحسبت من العدد ده × الحصص ÷ أيام الشهر.
           كل رقم قابل للتعديل بعدين من إعدادات الغرفة، بما فيها شيفتات إضافية وروتيشن أقسام وقواعد مخصصة.</p>
         <label className="check">
           <input type="checkbox" checked={openMonthNow}

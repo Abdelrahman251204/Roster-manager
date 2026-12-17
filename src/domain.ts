@@ -201,7 +201,7 @@ export function maternityKioskConfig(): RoomConfig {
 export interface Person {
   id: string; code: string; fullName: string; phone?: string | null
   protected?: boolean; mirrorOf?: string | null; mirrorTolerance?: number; excluded?: boolean
-  listed?: boolean; reviewStatus?: string; source?: string
+  listed?: boolean; reviewStatus?: string; source?: string; excludeReason?: string | null
 }
 export const isPendingUnlisted = (p: Person) => p.reviewStatus === 'pending'
 /** Human hours label; overnight shifts say so explicitly (Night 20:00-08:00). */
@@ -342,4 +342,11 @@ export function similarNames<T extends { fullName: string }>(typed: string, peop
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
     .map((x) => x.p)
+}
+
+/** Arabic partial-name autocomplete matching (ة/ه, ي/ى, hamza normalised). */
+export function matchNameQuery(names: string[], q: string, limit = 12): string[] {
+  const nq = normalizeName(q)
+  if (nq.length < 2) return []
+  return names.filter((n) => normalizeName(n).includes(nq)).slice(0, limit)
 }

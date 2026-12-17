@@ -14,7 +14,7 @@ import { validatePreferences, validateAssignments, blocking, mirrorDiff } from '
 import type { Shift, DayEntry } from '../src/rules.ts'
 import {
   defaultConfig, daysInMonthOf, monthLabelOf, normalizeName, priorityRanks,
-  feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts, similarNames, isPendingUnlisted,
+  feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts, similarNames, isPendingUnlisted, matchNameQuery,
 } from '../src/domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from '../src/domain.ts'
 import { buildRoster, assignDepartments } from '../src/builder.ts'
@@ -72,6 +72,7 @@ async function migrate(env: Env) {
     "review_status TEXT NOT NULL DEFAULT 'listed'", "source TEXT NOT NULL DEFAULT 'owner'",
     'merged_into TEXT'])
     await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
+  await env.DB.prepare('ALTER TABLE people ADD COLUMN exclude_reason TEXT').run().catch(() => {})
   migrated = true
 }
 const all = async (env: Env, sql: string, ...binds: unknown[]) =>
@@ -103,7 +104,7 @@ const parseCfg = (s: string): RoomConfig => normalizeConfig(JSON.parse(s))
 const personOut = (p: any): Person => ({
   id: p.id, code: p.code, fullName: p.full_name, phone: p.phone,
   protected: !!p.protected, mirrorOf: p.mirror_of, mirrorTolerance: p.mirror_tolerance, excluded: !!p.excluded,
-  listed: p.listed == null ? true : !!p.listed,
+  listed: p.listed == null ? true : !!p.listed, excludeReason: p.exclude_reason ?? null,
   reviewStatus: p.review_status ?? 'listed', source: p.source ?? 'owner',
 })
 
@@ -210,6 +211,25 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
     return json({ ok: true })
   }
 
+  // ---- group pre-seeds (owner only; names live in D1, never in repo/bundle) --
+  if (path === '/api/seeds' && method === 'GET') {
+    if (account.role !== 'owner') return err('forbidden', 'قوائم الجروبات الجاهزة للمالك بس.', 403)
+    const rows = await all(env, 'SELECT id, name, names_json FROM group_seeds ORDER BY id')
+    return json({ seeds: rows.map((r: any) => {
+      let n = 0; try { n = (JSON.parse(r.names_json) as unknown[]).length } catch {}
+      return { id: r.id, name: r.name, people: n }
+    }) })
+  }
+
+  if (seg[1] === 'seeds' && seg[2] && seg[3] === 'names' && method === 'GET') {
+    if (account.role !== 'owner') return err('forbidden', 'قوائم الجروبات الجاهزة للمالك بس.', 403)
+    const seed = await one(env, 'SELECT * FROM group_seeds WHERE id=?', seg[2])
+    if (!seed) return err('seed_not_found', 'قائمة الجروب دي مش موجودة.', 404)
+    const allNames = parseNames(JSON.parse(seed.names_json)).map((x) => x.name)
+    const q = new URL(req.url).searchParams.get('q') ?? ''
+    return json({ names: q ? matchNameQuery(allNames, q) : allNames, total: allNames.length })
+  }
+
   // ---- rooms ------------------------------------------------------------
   if (path === '/api/rooms' && method === 'GET') {
     const rooms = account.role === 'owner'
@@ -258,16 +278,36 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
     }
     const cfgErrs = validateConfig(cfg)
     if (cfgErrs.length) return err('bad_config', cfgErrs.join('\n'), 422, { errors: cfgErrs })
-    if (!String(body.name ?? '').trim()) return err('bad_name', 'اكتب اسم الغرفة.')
-    const names = parseNames(body.names)
-    if (body.names != null && names.length === 0)
+    let seed: any = null, seedNames: Array<{ name: string }> = []
+    if (body.seedId) {
+      if (account.role !== 'owner') return err('forbidden', 'قوائم الجروبات الجاهزة للمالك بس.', 403)
+      seed = await one(env, 'SELECT * FROM group_seeds WHERE id=?', String(body.seedId))
+      if (!seed) return err('seed_not_found', 'قائمة الجروب دي مش موجودة.', 404)
+      seedNames = parseNames(JSON.parse(seed.names_json))
+      if (!seedNames.length) return err('seed_empty', 'قائمة الجروب دي فاضية.', 422)
+    }
+    const roomName = String(body.name ?? '').trim() || seed?.name || ''
+    if (!roomName) return err('bad_name', 'اكتب اسم الغرفة.')
+    const names = [...seedNames, ...parseNames(body.names)]
+    if (!seed && body.names != null && names.length === 0)
       return err('bad_names', 'ملف الأسماء ما طلّعش ولا اسم. راجع الشكل: مصفوفة أسماء أو كائنات فيها name.')
     const id = uid()
     await run(env, 'INSERT INTO rooms (id,name,owner_id,share_token,share_state,config_json,status,created_at) VALUES (?,?,?,?,?,?,?,?)',
-      id, body.name || 'غرفة جديدة', account.id, rand(10).toLowerCase(), 'open', JSON.stringify(cfg), 'open', now())
-    await insertPeople(env, id, names)
-    await audit(env, id, null, account.email, 'room.create', body.name, { people: names.length })
-    return json({ id, people: names.length })
+      id, roomName, account.id, rand(10).toLowerCase(), 'open', JSON.stringify(cfg), 'open', now())
+    const added = await insertPeople(env, id, names)
+    let excludedCount = 0
+    const excludeNames = parseNames(body.excludeNames).map((x) => normalizeName(x.name))
+    if (excludeNames.length) {
+      const rows = await all(env, 'SELECT id, full_name FROM people WHERE room_id=?', id)
+      for (const r of rows) if (excludeNames.includes(normalizeName(r.full_name))) {
+        await run(env, 'UPDATE people SET excluded=1, exclude_reason=? WHERE id=?',
+          String(body.excludeReason ?? 'مستبعد من البداية (نقل/ساب المكان)'), r.id)
+        excludedCount++
+      }
+    }
+    await audit(env, id, null, account.email, 'room.create', roomName,
+      { people: added - excludedCount, total: added, excluded: excludedCount, seedId: seed?.id ?? null })
+    return json({ id, people: added - excludedCount, total: added, excluded: excludedCount, seedId: seed?.id ?? null })
   }
 
   const roomId = seg[1] === 'rooms' ? seg[2] : null
@@ -407,10 +447,21 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       const map: Record<string, string> = { fullName: 'full_name', phone: 'phone', mirrorOf: 'mirror_of', mirrorTolerance: 'mirror_tolerance' }
       for (const [k, col] of Object.entries(map)) if (k in body) { fields.push(`${col}=?`); binds.push(body[k]) }
       if ('protected' in body) { fields.push('protected=?'); binds.push(body.protected ? 1 : 0) }
-      if ('excluded' in body) { fields.push('excluded=?'); binds.push(body.excluded ? 1 : 0) }
+      if ('excluded' in body) {
+        fields.push('excluded=?'); binds.push(body.excluded ? 1 : 0)
+        fields.push('exclude_reason=?'); binds.push(body.excluded ? (body.excludeReason ?? 'نقل / ساب المكان') : null)
+      }
       if (fields.length) await run(env, `UPDATE people SET ${fields.join(',')} WHERE id=?`, ...binds, seg[4])
-      await audit(env, roomId, null, account.email, 'people.update', p.full_name, body)
-      return json({ ok: true })
+      const action = 'excluded' in body ? (body.excluded ? 'people.exclude' : 'people.restore') : 'people.update'
+      await audit(env, roomId, null, account.email, action, p.full_name, body)
+      let warning: string | null = null
+      if (body.excluded) {
+        const pub = await one(env, `SELECT p.month FROM projects p JOIN assignments a ON a.project_id=p.id
+          WHERE p.room_id=? AND p.status='published' AND a.person_id=? LIMIT 1`, roomId, seg[4])
+        if (pub) warning = `تنبيه: ${p.full_name} موجود في روستر منشور (${pub.month}) — الروستر المنشور بقى قديم ومحتاج إعادة بناء ونشر. تسجيله محفوظ ومش هيخش البناء الجاي.`
+      }
+      const active = (await one(env, "SELECT COUNT(*) n FROM people WHERE room_id=? AND excluded=0 AND review_status IN ('listed','approved')", roomId)).n
+      return json({ ok: true, warning, activePeople: active })
     }
     if (seg[3] === 'people' && seg[4] && method === 'DELETE') {
       if (role !== 'owner') return err('forbidden', 'حذف شخص للمالك بس. تقدر تستبعده.', 403)
@@ -420,6 +471,16 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       await run(env, 'DELETE FROM people WHERE id=? AND room_id=?', seg[4], roomId)
       await audit(env, roomId, null, account.email, 'people.delete', seg[4])
       return json({ ok: true })
+    }
+    if (seg[3] === 'apply-seed' && method === 'POST') {
+      if (role !== 'owner') return err('forbidden', 'قوائم الجروبات الجاهزة للمالك بس.', 403)
+      const seed = await one(env, 'SELECT * FROM group_seeds WHERE id=?', String(body.seedId ?? ''))
+      if (!seed) return err('seed_not_found', 'قائمة الجروب دي مش موجودة.', 404)
+      const existing = (await one(env, 'SELECT COUNT(*) n FROM people WHERE room_id=?', roomId)).n as number
+      if (existing > 0) return err('room_not_empty', 'الغرفة فيها ناس خلاص. القائمة الجاهزة بتتطبق على غرفة فاضية بس عشان ما نكررش حد.', 409)
+      const added = await insertPeople(env, roomId, parseNames(JSON.parse(seed.names_json)))
+      await audit(env, roomId, null, account.email, 'room.apply_seed', seed.id, { people: added })
+      return json({ ok: true, added, seedId: seed.id })
     }
     if (seg[3] === 'duplicate' && method === 'POST') {
       if (role !== 'owner') return err('forbidden', 'نسخ الغرفة للمالك بس.', 403)
@@ -778,6 +839,12 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
       person = { id, code: 'U-' + String(count + 1).padStart(3, '0'), fullName: typed,
         phone: body.phone ?? null, listed: false, reviewStatus: 'pending', source: 'self' }
       people.push(person)
+    }
+    if (!person && (body.personId || body.name)) {
+      const allPeople = (await all(env, 'SELECT * FROM people WHERE room_id=?', room.id)).map(personOut)
+      const ex = allPeople.find((p: Person) => p.excluded &&
+        (p.id === body.personId || (body.name && normalizeName(p.fullName) === normalizeName(body.name))))
+      if (ex) return { error: err('excluded', 'اسمك مستبعد من الغرفة دي (غالبًا نقلت أو سبت المكان). لو ده غلط، كلّم أدمن الغرفة يرجّعك.', 403) }
     }
     if (!person) return { error: err('R-15', 'الاسم اللي كتبته مش في القائمة. اتأكد من كتابته بالثلاثي، أو دوس «اسمي مش موجود» وسجّل عادي — الأدمن هيشوفك مميّز عنده ويراجعك.', 422) }
     const sub = state.submissions.find((s: any) => s.person_id === person!.id)

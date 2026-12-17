@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS people (
   mirror_of TEXT REFERENCES people(id),
   mirror_tolerance INTEGER NOT NULL DEFAULT 2,
   excluded INTEGER NOT NULL DEFAULT 0,
+  exclude_reason TEXT,                       -- transferred/left; history preserved, restore undoes
   listed INTEGER NOT NULL DEFAULT 1,         -- 0 = self-registered, not on owner's list
   review_status TEXT NOT NULL DEFAULT 'listed', -- listed|pending|approved|rejected|merged
   source TEXT NOT NULL DEFAULT 'owner',      -- owner|self
@@ -175,3 +176,14 @@ CREATE INDEX IF NOT EXISTS idx_exports_project ON export_jobs(project_id, create
 CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id);
 CREATE INDEX IF NOT EXISTS idx_assign_project_day ON assignments(project_id, day, shift);
 CREATE INDEX IF NOT EXISTS idx_pref_project_day ON preferences(project_id, day, shift);
+
+-- Group pre-seeds (2026-12-17): owner's faculty group lists, loaded server-side
+-- into D1 only (scripts/seed-groups.py + gitignored local seed file). Names are
+-- NEVER committed to the public repo or bundled in the frontend.
+CREATE TABLE IF NOT EXISTS group_seeds (
+  id TEXT PRIMARY KEY,                       -- e.g. G4A
+  name TEXT NOT NULL,                        -- room name when creating from seed
+  names_json TEXT NOT NULL,                  -- JSON array of full names
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

@@ -8,3 +8,4 @@ dist/
 *.tsbuildinfo
 dist-single.html
 dist-worker.js
+seeds/*.local.json
