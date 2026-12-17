@@ -912,7 +912,7 @@ const Grid = memo(function Grid({ state, cells, onCell, showUnavail, lockPinned 
           const pinned = !!(p as any).pinned
           const locked = lockPinned && pinned
           return <tr key={p.id} className={pinned ? 'pinned-row' : ''}>
-            <td className="name">{p.fullName}
+            <td className="name" title={p.fullName}>{p.fullName}
               {p.reviewStatus === 'pending' && <> <UnlistedBadge /></>}
               {p.protected && <span className="badge grey">محمي</span>}
               {pinned && <PinnedBadge />}

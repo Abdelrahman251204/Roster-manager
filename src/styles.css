@@ -470,3 +470,40 @@ details.help li{line-height:1.95}
 }
 .integrity-panel h2,.integrity-panel h3{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .msg svg{display:inline-block;vertical-align:-4px}
+
+/* phone layout fix 2026-12-17 (user screenshots): RTL overflow void.
+   Root cause: unbreakable Latin tokens (listed/excluded/pinned/custom_quotas)
+   and wide grid tables created scrollable overflow to the LEFT in RTL,
+   shifting the whole content column right with a black void. Clip page-level
+   horizontal overflow globally; only .scrollx containers may scroll sideways. */
+html,body{overflow-x:clip;max-width:100%}
+#root{min-width:0;max-width:100%}
+.wrap{width:min(1120px,100%);min-width:0;margin-inline:auto}
+.wrap.narrow{width:min(720px,100%)}
+.card,details.help,.integrity-panel,.diff-block{min-width:0;max-width:100%}
+p,li,.sub,.small,.msg,summary{overflow-wrap:break-word}
+code{overflow-wrap:anywhere;word-break:break-word;unicode-bidi:isolate}
+details.help ol{padding-inline-start:22px;margin:10px 0}
+details.help li{margin:8px 0;text-align:start}
+.scrollx{max-width:100%;min-width:0;overscroll-behavior-x:contain}
+img,svg,video{max-width:100%}
+input,select,textarea{min-width:0}
+.row>*{min-width:0}
+@media(max-width:860px){
+  .wrap{padding-bottom:calc(104px + env(safe-area-inset-bottom))}
+  .bottomnav{background:var(--card)}
+  /* roster/prefs grid on phone: compact sticky name + compact day cells */
+  .rostergrid{font-size:12px}
+  .rostergrid td.name,.rostergrid th.name{width:132px;min-width:132px;max-width:132px;
+    padding-inline:8px;font-size:12.5px;line-height:1.5;white-space:normal;
+    overflow:hidden;text-overflow:ellipsis}
+  .rostergrid th,.rostergrid td{padding:2px}
+  .cellbtn{min-width:36px;width:36px;height:38px;border-radius:9px;font-size:12px}
+  .covday{min-width:38px}
+  .card{overflow-x:clip}
+  .card.scrollx{overflow-x:auto}
+}
+@media(max-width:380px){
+  .rostergrid td.name,.rostergrid th.name{width:116px;min-width:116px;max-width:116px}
+  .cellbtn{min-width:34px;width:34px}
+}
