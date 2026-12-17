@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react'
 import { api, copyText, toast } from './api.ts'
-import PublicIntake from './PublicIntake.tsx'
-import RoomView from './RoomView.tsx'
+// Lazy: students on /r/… or /invite/… never download the admin workspace
+// (and vice versa) — keeps the phone first-load small.
+const PublicIntake = lazy(() => import('./PublicIntake.tsx'))
+const RoomView = lazy(() => import('./RoomView.tsx'))
 import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
 import ExcludePicker from './ExcludePicker.tsx'
 import { Icon, ThemeIcon, LogoMark } from './icons.tsx'
@@ -49,14 +51,26 @@ export async function shareLink(url: string, title: string) {
   await copyText(url)
 }
 
+const PageFallback = () => (
+  <main className="wrap narrow"><div className="card">
+    <div className="skeleton" style={{ height: 34, width: '55%' }} />
+    <div className="skeleton" /><div className="skeleton" style={{ width: '75%' }} />
+    <p className="small">بنحمّل…</p></div></main>
+)
+
 export default function App() {
   const path = location.pathname
   const { theme, toggle } = useTheme()
   return <>
     <Toasts />
-    {path.startsWith('/r/')
-      ? <PublicIntake shareToken={decodeURIComponent(path.slice(3))} theme={theme} toggleTheme={toggle} />
-      : <Admin theme={theme} toggleTheme={toggle} />}
+    <Suspense fallback={<PageFallback />}>
+      {path.startsWith('/invite/')
+        ? <PublicIntake inviteToken={decodeURIComponent(path.slice('/invite/'.length))}
+            theme={theme} toggleTheme={toggle} />
+        : path.startsWith('/r/')
+          ? <PublicIntake shareToken={decodeURIComponent(path.slice(3))} theme={theme} toggleTheme={toggle} />
+          : <Admin theme={theme} toggleTheme={toggle} />}
+    </Suspense>
   </>
 }
 

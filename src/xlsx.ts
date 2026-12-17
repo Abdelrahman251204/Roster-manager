@@ -682,3 +682,203 @@ export async function importXlsx(bytes: Uint8Array, data: WorkbookData): Promise
     diff: { cells: details.length, people, ...(biggest ? { biggest } : {}), details },
   }
 }
+
+// ---------------------------------------------------------------------------
+// Additive generic styled-workbook writer (round 4, doctor XLSX).
+// The round-trip export/import above is untouched. This builder reuses the
+// same zip/escaping helpers and adds what a print-ready sheet needs and the
+// round-trip writer deliberately does not have: merged title blocks, real
+// borders, per-cell fonts/fills, formulas with cached values, freeze panes
+// at an arbitrary row, auto-filters and page setup (orientation, paper,
+// fit-to-page, margins, print titles, header/footer). Styles are interned
+// by value so a 46x31 grid does not emit thousands of style records.
+// ---------------------------------------------------------------------------
+export interface XlsxFont { name?: string; size?: number; bold?: boolean; italic?: boolean; underline?: boolean; color?: string }
+export interface XlsxBorderSide { style: 'thin' | 'medium' | 'thick' | 'double' | 'dashed' | 'dotted'; color?: string }
+export interface XlsxStyle {
+  font?: XlsxFont
+  fill?: string                       // ARGB or RRGGBB solid fill
+  border?: { left?: XlsxBorderSide; right?: XlsxBorderSide; top?: XlsxBorderSide; bottom?: XlsxBorderSide }
+  align?: { horizontal?: 'left' | 'center' | 'right'; vertical?: 'top' | 'center' | 'bottom'; wrap?: boolean; readingOrder?: 1 | 2 }
+  numFmt?: string                     // e.g. '0', '0.0%'
+}
+export interface XlsxCell { v?: string | number | null; s?: XlsxStyle; formula?: string }
+export interface XlsxSheet {
+  name: string
+  rows: XlsxCell[][]
+  widths?: number[]
+  merges?: string[]                   // e.g. 'A1:D1' (logical columns, RTL view flips display)
+  freeze?: { cols: number; rows: number }
+  autoFilter?: string                 // e.g. 'A6:AL52'
+  rowHeights?: Record<number, number>
+  rtl?: boolean                       // default true (Arabic sheets)
+  print?: {
+    orientation?: 'portrait' | 'landscape'
+    paperSize?: number                // OOXML: 1=Letter 5=Legal 8=A3 9=A4
+    fitToWidth?: number; fitToHeight?: number   // 0 = as many as needed
+    margins?: { left: number; right: number; top: number; bottom: number; header: number; footer: number }
+    printTitleRows?: string           // e.g. '1:6'
+    header?: string; footer?: string  // Excel codes allowed: &P page, &N pages, &D date
+    horizontalCentered?: boolean
+  }
+}
+
+const argb = (c: string) => {
+  const h = c.replace(/^#/, '').toUpperCase()
+  return h.length === 6 ? 'FF' + h : h
+}
+
+export function buildStyledXlsx(sheets: XlsxSheet[]): Uint8Array {
+  // Intern fonts / fills / borders / xfs by their XML so repeats are free.
+  const intern = (list: string[], xml: string) => {
+    const i = list.indexOf(xml)
+    if (i >= 0) return i
+    list.push(xml)
+    return list.length - 1
+  }
+  const fonts: string[] = []
+  const fills: string[] = [
+    '<fill><patternFill patternType="none"/></fill>',
+    '<fill><patternFill patternType="gray125"/></fill>',
+  ]
+  const borders: string[] = []
+  const numFmts: string[] = []
+  const xfs: string[] = []
+  const fontId = (f: XlsxFont = {}) => intern(fonts,
+    `<font>${f.bold ? '<b/>' : ''}${f.italic ? '<i/>' : ''}${f.underline ? '<u/>' : ''}` +
+    `<sz val="${f.size ?? 11}"/>${f.color ? `<color rgb="${argb(f.color)}"/>` : ''}` +
+    `<name val="${esc(f.name ?? 'Calibri')}"/><family val="2"/></font>`)
+  const fillId = (fill?: string) => fill
+    ? intern(fills, `<fill><patternFill patternType="solid"><fgColor rgb="${argb(fill)}"/><bgColor rgb="${argb(fill)}"/></patternFill></fill>`)
+    : 0
+  const borderId = (b: XlsxStyle['border']) => {
+    const one = (tag: string, s?: XlsxBorderSide) => s
+      ? `<${tag} style="${s.style}"><color rgb="${argb(s.color ?? 'FF000000')}"/></${tag}>`
+      : `<${tag}/>`
+    return intern(borders,
+      `<border>${one('left', b?.left)}${one('right', b?.right)}${one('top', b?.top)}${one('bottom', b?.bottom)}<diagonal/></border>`)
+  }
+  const numFmtId = (fmt?: string) => {
+    if (!fmt || fmt === 'General') return 0
+    if (fmt === '0') return 1
+    const i = intern(numFmts, fmt)
+    return 164 + i
+  }
+  const styleId = (s?: XlsxStyle) => {
+    const a = s?.align
+    const alignXml = a
+      ? `<alignment${a.horizontal ? ` horizontal="${a.horizontal}"` : ''}${a.vertical ? ` vertical="${a.vertical}"` : ''}` +
+        `${a.wrap ? ' wrapText="1"' : ''}${a.readingOrder ? ` readingOrder="${a.readingOrder}"` : ''}/>`
+      : ''
+    const f = fontId(s?.font), fl = fillId(s?.fill), bo = borderId(s?.border), nf = numFmtId(s?.numFmt)
+    return intern(xfs,
+      `<xf numFmtId="${nf}" fontId="${f}" fillId="${fl}" borderId="${bo}" xfId="0"` +
+      ` applyFont="1"${fl ? ' applyFill="1"' : ''}${bo ? ' applyBorder="1"' : ''}` +
+      `${nf ? ' applyNumberFormat="1"' : ''}${alignXml ? ' applyAlignment="1"' : ''}>${alignXml}</xf>`)
+  }
+  // Resolve every cell's style first so the style table is complete.
+  const resolved = sheets.map((sheet) => sheet.rows.map((row) =>
+    row.map((c) => ({ ...c, sid: styleId(c.s) }))))
+
+  const sheetXmlStyled = (sheet: XlsxSheet, si: number): string => {
+    const rows = resolved[si]
+    const maxCol = Math.max(1, ...rows.map((r) => r.length))
+    const cols = sheet.widths?.length
+      ? `<cols>${sheet.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`
+      : ''
+    const fz = sheet.freeze
+    const freeze = fz && (fz.cols || fz.rows)
+      ? `<pane xSplit="${fz.cols}" ySplit="${fz.rows}" topLeftCell="${colName(fz.cols)}${fz.rows + 1}" ` +
+        `activePane="${fz.cols && fz.rows ? 'bottomRight' : fz.cols ? 'topRight' : 'bottomLeft'}" state="frozen"/>` +
+        `<selection pane="bottomRight" activeCell="${colName(fz.cols)}${fz.rows + 1}" sqref="${colName(fz.cols)}${fz.rows + 1}"/>`
+      : `<selection activeCell="A1" sqref="A1"/>`
+    const body = rows.map((cells, ri) => {
+      const row = ri + 1
+      const h = sheet.rowHeights?.[row]
+      const inner = cells.map((c, ci) => {
+        const ref = `${colName(ci)}${row}`
+        if (c.formula)
+          return `<c r="${ref}" s="${c.sid}"><f>${esc(c.formula)}</f>` +
+            (typeof c.v === 'number' ? `<v>${c.v}</v>` : '') + `</c>`
+        if (c.v == null || c.v === '') return c.s ? `<c r="${ref}" s="${c.sid}"/>` : ''
+        if (typeof c.v === 'number') return `<c r="${ref}" s="${c.sid}"><v>${c.v}</v></c>`
+        return `<c r="${ref}" s="${c.sid}" t="inlineStr"><is><t xml:space="preserve">${esc(c.v)}</t></is></c>`
+      }).join('')
+      return `<row r="${row}"${h ? ` ht="${h}" customHeight="1"` : ''}>${inner}</row>`
+    }).join('')
+    const p = sheet.print
+    const fit = p && (p.fitToWidth != null || p.fitToHeight != null)
+    const m = p?.margins ?? { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 }
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+      `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+      `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+      (fit ? `<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>` : '') +
+      `<dimension ref="A1:${colName(maxCol - 1)}${rows.length}"/>` +
+      `<sheetViews><sheetView workbookViewId="0"${sheet.rtl === false ? '' : ' rightToLeft="1"'} showGridLines="0">${freeze}</sheetView></sheetViews>` +
+      `<sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${body}</sheetData>` +
+      (sheet.autoFilter ? `<autoFilter ref="${sheet.autoFilter}"/>` : '') +
+      (sheet.merges?.length
+        ? `<mergeCells count="${sheet.merges.length}">${sheet.merges.map((r) => `<mergeCell ref="${r}"/>`).join('')}</mergeCells>` : '') +
+      (p?.horizontalCentered ? `<printOptions horizontalCentered="1"/>` : '') +
+      `<pageMargins left="${m.left}" right="${m.right}" top="${m.top}" bottom="${m.bottom}" header="${m.header}" footer="${m.footer}"/>` +
+      (p ? `<pageSetup paperSize="${p.paperSize ?? 9}" orientation="${p.orientation ?? 'portrait'}"` +
+        (fit ? ` fitToWidth="${p.fitToWidth ?? 1}" fitToHeight="${p.fitToHeight ?? 0}"` : '') + `/>` : '') +
+      (p?.header || p?.footer
+        ? `<headerFooter>${p.header ? `<oddHeader>${esc(p.header)}</oddHeader>` : ''}` +
+          `${p.footer ? `<oddFooter>${esc(p.footer)}</oddFooter>` : ''}</headerFooter>` : '') +
+      `</worksheet>`
+  }
+
+  const styles =
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+    (numFmts.length
+      ? `<numFmts count="${numFmts.length}">${numFmts.map((f, i) => `<numFmt numFmtId="${164 + i}" formatCode="${esc(f)}"/>`).join('')}</numFmts>` : '') +
+    `<fonts count="${fonts.length}">${fonts.join('')}</fonts>` +
+    `<fills count="${fills.length}">${fills.join('')}</fills>` +
+    `<borders count="${borders.length}">${borders.join('')}</borders>` +
+    `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+    `<cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs>` +
+    `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`
+
+  const enc = new TextEncoder()
+  const definedNames = sheets
+    .map((s, i) => s.print?.printTitleRows
+      ? `<definedName name="_xlnm.Print_Titles" localSheetId="${i}">'${esc(s.name.replace(/'/g, "''"))}'!$${s.print.printTitleRows.replace(':', ':$')}</definedName>`
+      : '')
+    .filter(Boolean).join('')
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="xml" ContentType="application/xml"/>` +
+    `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+    sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') +
+    `</Types>`
+  const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
+    `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="16000" windowHeight="9000"/></bookViews>` +
+    `<sheets>${sheets.map((s, i) => `<sheet name="${esc(s.name.slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets>` +
+    (definedNames ? `<definedNames>${definedNames}</definedNames>` : '') +
+    `<calcPr fullCalcOnLoad="1"/></workbook>`
+  const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('') +
+    `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
+
+  return zipStore([
+    { name: '[Content_Types].xml', data: enc.encode(contentTypes) },
+    { name: '_rels/.rels', data: enc.encode(rootRels) },
+    { name: 'xl/workbook.xml', data: enc.encode(workbook) },
+    { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(workbookRels) },
+    { name: 'xl/styles.xml', data: enc.encode(styles) },
+    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: enc.encode(sheetXmlStyled(s, i)) })),
+  ])
+}
+
+/** Column letters for a 0-based index (exported for formula builders). */
+export const xlsxColName = colName

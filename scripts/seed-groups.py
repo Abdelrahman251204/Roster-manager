@@ -20,6 +20,8 @@ SEED_FILE = ROOT / "seeds" / "groups.local.json"
 def main() -> int:
     data = json.loads(SEED_FILE.read_text())
     groups = data["groups"]
+    if len(sys.argv) > 1:
+        groups = [g for g in groups if g["id"] in sys.argv[1:]]
     for g in groups:
         names = [n.strip() for n in g["names"] if n and n.strip()]
         assert len(names) == len(set(names)), f"duplicate names in {g['id']}"

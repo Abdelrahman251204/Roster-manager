@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
-import { api, copyText, download, token, toast } from './api.ts'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, copyText, download, downloadAuthed, normalizeCustom, RULE_LABELS, EXEMPTABLE_RULES, token, toast } from './api.ts'
+import type { CustomRules } from './api.ts'
 import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
 import ExcludePicker from './ExcludePicker.tsx'
 import { matchNameQuery } from './domain.ts'
@@ -7,7 +8,7 @@ import { shareLink } from './App.tsx'
 import { statusAr } from './App.tsx'
 import { Icon, ThemeIcon } from './icons.tsx'
 import {
-  WEEKDAYS_AR, weekdayOf, daysInMonthOf, coverage, normalizeConfig, shiftName, shiftColor,
+  WEEKDAYS_AR, weekdayOf, daysInMonthOf, coverage, normalizeConfig, shiftName, shiftColor, bandOf,
 } from './domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from './domain.ts'
 import type { Shift } from './rules.ts'
@@ -220,10 +221,10 @@ export default function RoomView({ roomId, account, back, theme, toggleTheme }: 
       {state && tab === 'analytics' && <Analytics state={state} data={data} />}
       {tab === 'people' && <People data={data} state={state} roomId={roomId} write={write} owner={data.role === 'owner'} act={act} />}
       {tab === 'rules' && <Rules data={data} roomId={roomId} write={write} act={act} back={back} />}
-      {state && tab === 'prefs' && <Prefs state={state} write={write} act={act} />}
-      {state && tab === 'builder' && <Builder state={state} write={write} act={act} refresh={refresh} />}
+      {state && tab === 'prefs' && <Prefs state={state} roomId={roomId} write={write} act={act} />}
+      {state && tab === 'builder' && <Builder state={state} roomId={roomId} write={write} owner={data.role === 'owner'} act={act} refresh={refresh} />}
       {state && tab === 'violations' && <Violations state={state} owner={data.role === 'owner'} act={act} />}
-      {state && tab === 'exports' && <Exports state={state} write={write} owner={data.role === 'owner'} act={act} />}
+      {state && tab === 'exports' && <Exports state={state} roomId={roomId} roomName={data.room.name} write={write} owner={data.role === 'owner'} act={act} />}
       {state && tab === 'messages' && <Messages state={state} />}
       {tab === 'audit' && <Audit data={data} state={state} />}
     </main>
@@ -418,6 +419,105 @@ function Analytics({ state, data }: any) {
   )
 }
 
+
+/** Badges + one-line summary for pin/custom/invite state on a person. */
+export const PinnedBadge = () => <span className="badge pin"><Icon name="pin" size={13} /> مثبّت</span>
+export const CustomBadge = () => <span className="badge custom"><Icon name="sliders" size={13} /> قواعد خاصة</span>
+function customSummary(p: any, cfg: any) {
+  const c = normalizeCustom(p.custom)
+  if (!c) return ''
+  const parts: string[] = []
+  for (const [code, n] of Object.entries(c.quotas))
+    parts.push(`${shiftName(cfg, code)} ${n}`)
+  if (c.exemptions.length) parts.push(`مستثنى من ${c.exemptions.join('، ')}`)
+  if (c.reason) parts.push(c.reason)
+  return parts.join(' · ')
+}
+
+/** Custom-rules editor: per-shift quota steppers (opt-in per shift),
+ *  rule exemptions multi-select with labels, and a recorded reason. */
+function CustomRulesEditor({ person, cfg, onClose, onSave, onClear }: any) {
+  const existing = normalizeCustom(person.custom)
+  const shifts: any[] = cfg?.shifts ?? []
+  const [enabled, setEnabled] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(shifts.map((sh) => [sh.code, existing?.quotas?.[sh.code] != null])))
+  const [quotas, setQuotas] = useState<Record<string, number>>(() =>
+    Object.fromEntries(shifts.map((sh) => [sh.code, existing?.quotas?.[sh.code] ?? sh.quota ?? 0])))
+  const [exemptions, setExemptions] = useState<string[]>(existing?.exemptions ?? [])
+  const [reason, setReason] = useState(existing?.reason ?? '')
+  const [busy, setBusy] = useState(false)
+  const toggleRule = (r: string) =>
+    setExemptions(exemptions.includes(r) ? exemptions.filter((x) => x !== r) : [...exemptions, r])
+  return (
+    <>
+      <div className="scrim" onClick={onClose} />
+      <div className="modal-card wide" role="dialog" aria-modal="true"
+        aria-label={`قواعد خاصة لـ ${person.fullName}`}>
+        <div className="card-head">
+          <h2>قواعد خاصة — {person.fullName}</h2>
+          <button className="btn small secondary" onClick={onClose}>إغلاق</button>
+        </div>
+        <p className="sub">حصص مختلفة عن باقي الغرفة (زي لونج 14 بدل 10)، أو استثناء من قواعد معينة.
+          بتتطبق في فورم التسجيل والبناء، والطالب بيشوفها في لينكه.</p>
+        <h3>حصص خاصة</h3>
+        {shifts.map((sh) => (
+          <div key={sh.code} className="stepper-row">
+            <div className="meta">
+              <b><span className="shift-dot" style={{ background: sh.color }} /> {sh.name}
+                <span className="small"> ({sh.code})</span></b>
+              <label className="check" style={{ padding: 0, margin: 0, minHeight: 40 }}>
+                <input type="checkbox" checked={!!enabled[sh.code]}
+                  onChange={(e) => setEnabled({ ...enabled, [sh.code]: e.target.checked })} />
+                حصة خاصة (العام {sh.quota})</label>
+            </div>
+            <div className="stepper">
+              <button type="button" aria-label={`قلّل ${sh.name}`}
+                disabled={!enabled[sh.code] || quotas[sh.code] <= 0}
+                onClick={() => setQuotas({ ...quotas, [sh.code]: Math.max(0, quotas[sh.code] - 1) })}>−</button>
+              <span className="val">{quotas[sh.code]}</span>
+              <button type="button" aria-label={`زوّد ${sh.name}`}
+                disabled={!enabled[sh.code] || quotas[sh.code] >= 31}
+                onClick={() => setQuotas({ ...quotas, [sh.code]: Math.min(31, quotas[sh.code] + 1) })}>+</button>
+            </div>
+          </div>
+        ))}
+        <h3>استثناء من قواعد</h3>
+        <div className="rule-grid">
+          {EXEMPTABLE_RULES.map((r) => (
+            <label key={r} className="check rule-check">
+              <input type="checkbox" checked={exemptions.includes(r)} onChange={() => toggleRule(r)} />
+              <span><b dir="ltr">{r}</b> — {RULE_LABELS[r]}</span>
+            </label>
+          ))}
+        </div>
+        <label>السبب (بيتسجل وبيبان للطالب)</label>
+        <input value={reason} onChange={(e) => setReason(e.target.value)}
+          placeholder="مثال: ظروف صحية / اتفاق مع المشرف / …" />
+        <div className="action-grid" style={{ marginTop: 16 }}>
+          <button className="btn" disabled={busy} onClick={async () => {
+            setBusy(true)
+            try {
+              await onSave({
+                quotas: Object.fromEntries(shifts.filter((sh) => enabled[sh.code])
+                  .map((sh) => [sh.code, quotas[sh.code]])),
+                exemptions, reason: reason.trim(),
+              } as CustomRules)
+              onClose()
+            } catch { /* error toast already shown by act */ } finally { setBusy(false) }
+          }}><Icon name="check" size={18} /> احفظ القواعد الخاصة</button>
+          <button className="btn secondary" onClick={onClose}>إلغاء</button>
+        </div>
+        {existing && <button className="btn ghost big" style={{ marginTop: 8, color: 'var(--bad)' }}
+          disabled={busy} onClick={async () => {
+            if (!confirm(`شيل كل القواعد الخاصة عن ${person.fullName} وارجع لقواعد الغرفة العامة؟`)) return
+            setBusy(true)
+            try { await onClear(); onClose() } catch { /* toast shown */ } finally { setBusy(false) }
+          }}>شيل القواعد الخاصة وارجع للعام</button>}
+      </div>
+    </>
+  )
+}
+
 function People({ data, state, roomId, write, owner, act }: any) {
   const [names, setNames] = useState<Array<{ name: string; phone?: string }>>([])
   const [adminEmail, setAdminEmail] = useState('')
@@ -431,16 +531,27 @@ function People({ data, state, roomId, write, owner, act }: any) {
       api('/api/seeds').then((r) => setSeeds(r.seeds ?? [])).catch(() => {})
   }, [])
   const [editing, setEditing] = useState<string | null>(null)
+  const [customTarget, setCustomTarget] = useState<any>(null)
+  const [invites, setInvites] = useState<Record<string, string>>({})
+  const [busyId, setBusyId] = useState<string>('')
+  const cfg = state?.cfg ?? normalizeConfig(data.room.config)
+  const inviteMessage = (p: Person, url: string) =>
+    `أهلًا ${p.fullName}، ده لينكك الخاص لتسجيل رغبتك في روستر ${data.room.name}` +
+    `${state?.project?.month ? ` شهر ${state.project.month}` : ''}. افتحه واختار أيامك على طول، ` +
+    `واحتفظ بكود التعديل اللي هيطلعلك بعد ما تبعت. اللينك ده ليك إنت بس ما تبعتهوش لحد:\n${url}`
   const [editForm, setEditForm] = useState({ fullName: '', phone: '' })
   const people: Person[] = data.people
   const pendingCount = people.filter((p) => p.reviewStatus === 'pending').length
-  const filtered = people.filter((p) =>
+  const filtered = useMemo(() => people.filter((p) =>
     (filter === 'all' ? p.reviewStatus !== 'merged'
       : filter === 'listed' ? (p.reviewStatus === 'listed' || p.reviewStatus === 'approved')
         : filter === 'pending' ? p.reviewStatus === 'pending'
           : filter === 'rejected' ? p.reviewStatus === 'rejected'
-            : p.excluded) &&
-    (!q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim())))
+            : filter === 'pinned' ? !!(p as any).pinned
+              : filter === 'custom' ? !!normalizeCustom((p as any).custom)
+                : p.excluded) &&
+    (!q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim()))),
+    [people, filter, q])
   const visible = showAll ? filtered : filtered.slice(0, 60)
   const exportCsv = () => {
     const rows = [['code', 'name', 'phone', 'status'],
@@ -468,6 +579,8 @@ function People({ data, state, roomId, write, owner, act }: any) {
             <option value="listed">في القائمة</option>
             <option value="pending">مش في القائمة ({pendingCount})</option>
             <option value="rejected">مرفوض</option>
+            <option value="pinned">مثبّت</option>
+            <option value="custom">قواعد خاصة</option>
             <option value="excluded">مستبعد</option>
           </select>
         </div>
@@ -490,6 +603,9 @@ function People({ data, state, roomId, write, owner, act }: any) {
                       {p.reviewStatus === 'approved' && <span className="badge">اتعتمد من بره القائمة</span>}
                       {p.reviewStatus === 'rejected' && <span className="badge bad">مرفوض</span>}
                       {p.protected && <span className="badge grey">محمي</span>}
+                      {(p as any).pinned && <PinnedBadge />}
+                      {normalizeCustom((p as any).custom) && <CustomBadge />}
+                      {(p as any).hasInvite && <span className="badge grey"><Icon name="link" size={13} /> لينك خاص شغال</span>}
                       {p.excluded && p.reviewStatus !== 'rejected' && <span className="badge grey">مستبعد</span>}
                     </>}
                 <div className="small">
@@ -499,6 +615,8 @@ function People({ data, state, roomId, write, owner, act }: any) {
                       : ' لسه ما سجّلش'}
                   {p.mirrorOf && <> · زي {people.find((x) => x.id === p.mirrorOf)?.fullName}</>}
                 </div>
+                {customSummary(p, cfg) && <div className="small custom-summary">
+                  <Icon name="sliders" size={14} /> {customSummary(p, cfg)}</div>}
                 {write && editing !== p.id && (
                   <div className="row" style={{ marginTop: 8 }}>
                     <label className="check" style={{ padding: 0, margin: 0, minHeight: 40 }}>
@@ -517,6 +635,63 @@ function People({ data, state, roomId, write, owner, act }: any) {
                       {people.filter((x) => x.id !== p.id && x.reviewStatus !== 'merged')
                         .map((x) => <option key={x.id} value={x.id}>زي {x.fullName}</option>)}
                     </select>
+                  </div>
+                )}
+                {write && editing !== p.id && (
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <button className={'btn small ' + ((p as any).pinned ? '' : 'secondary')}
+                      disabled={busyId === p.id} aria-pressed={!!(p as any).pinned}
+                      title="المثبّت ما بيتغيّرش في البناء ولا بالتعديل اليدوي"
+                      onClick={async () => {
+                        setBusyId(p.id)
+                        try {
+                          await act(() => api(`/api/rooms/${roomId}/people/${p.id}/pin`,
+                            { body: { pinned: !(p as any).pinned } }),
+                            (p as any).pinned ? `${p.fullName} اتفك تثبيته.` : `${p.fullName} بقى مثبّت — البناء والتعديل اليدوي مش هيغيّروه.`)
+                        } catch { /* toast shown */ } finally { setBusyId('') }
+                      }}>
+                      <Icon name="pin" size={16} /> {(p as any).pinned ? 'مثبّت — فك التثبيت' : 'ثبّت'}</button>
+                    <button className="btn small secondary" onClick={() => setCustomTarget(p)}>
+                      <Icon name="sliders" size={16} /> قواعد خاصة</button>
+                    <button className="btn small secondary" disabled={busyId === p.id}
+                      onClick={async () => {
+                        setBusyId(p.id)
+                        try {
+                          const r = await api(`/api/rooms/${roomId}/people/${p.id}/invite`, { body: {} })
+                          const url = r.path
+                            ? (String(r.path).startsWith('http') ? r.path : location.origin + r.path)
+                            : `${location.origin}/invite/${r.token}`
+                          setInvites({ ...invites, [p.id]: url })
+                          toast(`اتعمل لينك خاص لـ ${p.fullName} — انسخه وابعهوله`)
+                          await act(async () => ({}))
+                        } catch (e: any) { toast(e.message, 'err') } finally { setBusyId('') }
+                      }}>
+                      <Icon name="link" size={16} /> {(p as any).hasInvite ? 'لينك خاص جديد' : 'لينك خاص'}</button>
+                    {(p as any).hasInvite && <button className="btn small ghost" style={{ color: 'var(--bad)' }}
+                      disabled={busyId === p.id} onClick={async () => {
+                        if (!confirm(`إلغاء اللينك الخاص بـ ${p.fullName}؟ اللينك اللي معاه هيوقف فورًا.`)) return
+                        setBusyId(p.id)
+                        try {
+                          await act(() => api(`/api/rooms/${roomId}/people/${p.id}/invite`, { method: 'DELETE' }),
+                            `اللينك الخاص بـ ${p.fullName} اتلغى.`)
+                          const next = { ...invites }; delete next[p.id]; setInvites(next)
+                        } catch { /* toast shown */ } finally { setBusyId('') }
+                      }}>إلغاء اللينك</button>}
+                  </div>
+                )}
+                {invites[p.id] && (
+                  <div className="invite-panel">
+                    <p className="section-label" style={{ margin: 0 }}>اللينك الخاص بـ {p.fullName} — ليه هو بس</p>
+                    <div className="share-url"><Icon name="link" size={18} /><code>{invites[p.id]}</code></div>
+                    <div className="row">
+                      <button className="btn small" onClick={() => copyText(invites[p.id])}>
+                        <Icon name="copy" size={16} /> انسخ اللينك</button>
+                      <button className="btn small secondary"
+                        onClick={() => copyText(inviteMessage(p, invites[p.id]))}>
+                        <Icon name="message" size={16} /> انسخ رسالة جاهزة للواتساب</button>
+                    </div>
+                    <p className="small" style={{ margin: 0 }}>التطبيق ما بيبعتش واتساب بنفسه — انسخ الرسالة والصقها له.
+                      عمل لينك جديد أو إلغاؤه بيوقف اللينك ده.</p>
                   </div>
                 )}
               </div>
@@ -550,7 +725,8 @@ function People({ data, state, roomId, write, owner, act }: any) {
         {filtered.length > visible.length &&
           <button className="btn secondary big" onClick={() => setShowAll(true)}>
             ورّيني الكل ({filtered.length})</button>}
-        <p className="small">المحمي: البناء ما يغيّرش رغبته أبدًا. المستبعد: ما يرجعش للروستر تلقائيًا.
+        <p className="small">المثبّت: أيامه ما بتتغيّرش لا في البناء ولا يدويًا. القواعد الخاصة: حصص/استثناءات للطالب ده بس.
+          المحمي: البناء ما يغيّرش رغبته أبدًا. المستبعد: ما يرجعش للروستر تلقائيًا.
           أرقام الموبايل ما بتطلعش في أي ملف بيتنشر.</p>
       </div>
       {owner && people.length === 0 && seeds.length > 0 && <div className="card">
@@ -617,6 +793,15 @@ function People({ data, state, roomId, write, owner, act }: any) {
           }, 'اتضافت الأسماء الجديدة (المكرر اتساب زي ما هو).')}>
           ضيف {names.length || ''} للغرفة</button>
       </div>}
+      {customTarget && write && <CustomRulesEditor person={customTarget} cfg={normalizeConfig(data.room.config)}
+        onClose={() => setCustomTarget(null)}
+        onSave={(body: CustomRules) => act(() =>
+          api(`/api/rooms/${roomId}/people/${customTarget.id}/custom`, { method: 'PUT', body }),
+          `القواعد الخاصة بـ ${customTarget.fullName} اتحفظت.`)}
+        onClear={() => act(() =>
+          api(`/api/rooms/${roomId}/people/${customTarget.id}/custom`,
+            { method: 'PUT', body: { quotas: {}, exemptions: [], reason: '' } }),
+          `${customTarget.fullName} رجع لقواعد الغرفة العامة.`)} />}
       {owner && <div className="card">
         <h2>أدمن الغرفة والمشاهدين</h2>
         <p className="small">{data.admins.map((a: any) => `${a.name} (${a.email}) — ${a.role === 'admin' ? 'أدمن' : 'مشاهد'}`).join(' · ') || 'لسه مفيش حد غيرك.'}
@@ -699,55 +884,168 @@ function Rules({ data, roomId, write, act, back }: any) {
   )
 }
 
-function Grid({ state, cells, onCell, showUnavail }: any) {
+/** Roster/preferences grid. Memoised + precomputed maps: a 46x31 grid used
+ *  to re-filter cells/submissions per cell on every render. */
+const Grid = memo(function Grid({ state, cells, onCell, showUnavail, lockPinned }: any) {
   const dim = daysInMonthOf(state.project.month)
-  const map = new Map<string, any>(cells.map((c: any) => [`${c.personId}|${c.day}`, c]))
-  const prefMap = new Map<string, PrefCell>(state.prefs.map((p: PrefCell) => [`${p.personId}|${p.day}`, p]))
+  const { map, prefMap, submitted, counts, fulMap, people } = useMemo(() => {
+    const map = new Map<string, any>(cells.map((c: any) => [`${c.personId}|${c.day}`, c]))
+    const prefMap = new Map<string, PrefCell>(state.prefs.map((x: PrefCell) => [`${x.personId}|${x.day}`, x]))
+    const submitted = new Set(state.submissions.map((x: any) => x.personId))
+    const counts = new Map<string, number>()
+    for (const c of cells) if (c.shift)
+      counts.set(`${c.personId}|${c.shift}`, (counts.get(`${c.personId}|${c.shift}`) ?? 0) + 1)
+    const fulMap = new Map<string, any>(state.fulfilment.map((f: any) => [f.personId, f]))
+    const people = state.people.filter((x: Person) => !x.excluded)
+    return { map, prefMap, submitted, counts, fulMap, people }
+  }, [cells, state.prefs, state.submissions, state.fulfilment, state.people])
+  const days = useMemo(() => Array.from({ length: dim }, (_, i) => i + 1), [dim])
   return (
     <div className="scrollx"><table className="rostergrid">
       <thead><tr><th className="name">الاسم</th>
-        {Array.from({ length: dim }, (_, i) => i + 1).map((d) =>
+        {days.map((d) =>
           <th key={d}>{d}<br /><span className="small">{WEEKDAYS_AR[weekdayOf(state.project.month, d)].slice(0, 4)}</span></th>)}
-        {state.cfg.shiftTypes.map((s: string) => <th key={s} title={shiftName(state.cfg, s)}>{s}</th>)}<th>%</th></tr></thead>
+        {state.cfg.shiftTypes.map((sh: string) => <th key={sh} title={shiftName(state.cfg, sh)}>{sh}</th>)}<th>%</th></tr></thead>
       <tbody>
-        {state.people.filter((p: Person) => !p.excluded).map((p: Person) => {
-          const mine = cells.filter((c: any) => c.personId === p.id && c.shift)
-          const f = state.fulfilment.find((x: any) => x.personId === p.id)
-          return <tr key={p.id}><td className="name">{p.fullName}
+        {people.map((p: Person) => {
+          const f = fulMap.get(p.id)
+          const pinned = !!(p as any).pinned
+          const locked = lockPinned && pinned
+          return <tr key={p.id} className={pinned ? 'pinned-row' : ''}>
+            <td className="name">{p.fullName}
               {p.reviewStatus === 'pending' && <> <UnlistedBadge /></>}
-              {p.protected && <span className="badge grey">محمي</span>}</td>
-            {Array.from({ length: dim }, (_, i) => i + 1).map((d) => {
+              {p.protected && <span className="badge grey">محمي</span>}
+              {pinned && <PinnedBadge />}
+              {normalizeCustom((p as any).custom) && <CustomBadge />}</td>
+            {days.map((d) => {
               const c = map.get(`${p.id}|${d}`)
               const pref = prefMap.get(`${p.id}|${d}`)
-              const changed = c?.shift && pref?.shift !== c.shift && state.submissions.some((s: any) => s.personId === p.id)
+              const changed = c?.shift && pref?.shift !== c.shift && submitted.has(p.id)
               return <td key={d}>
-                <button className={'cellbtn' + (changed ? ' changed' : '') + (showUnavail && pref?.unavailable ? ' unavail' : '')}
+                <button disabled={locked}
+                  className={'cellbtn' + (changed ? ' changed' : '') + (showUnavail && pref?.unavailable ? ' unavail' : '')
+                    + (locked ? ' pinned-cell' : '')}
                   style={c?.shift ? { background: shiftColor(state.cfg, c.shift) + '26', color: shiftColor(state.cfg, c.shift) } : {}}
-                  title={c?.department ?? (pref?.unavailable ? 'مش متاح' : '')}
+                  title={locked ? `${p.fullName} مثبّت — أيامه ما بتتعدلش يدويًا. فك التثبيت من تبويب الناس لو عايز تعدّل.`
+                    : c?.department ?? (pref?.unavailable ? 'مش متاح' : '')}
+                  aria-label={locked ? `${p.fullName} يوم ${d} مثبّت` : undefined}
                   onClick={() => onCell?.(p, d, c)}>
                   {c?.shift ?? (showUnavail && pref?.unavailable ? '✕' : '')}
                 </button></td>
             })}
-{state.cfg.shiftTypes.map((s: string) =>
-              <td key={s}>{mine.filter((c: any) => c.shift === s).length}</td>)}
+            {state.cfg.shiftTypes.map((sh: string) =>
+              <td key={sh}>{counts.get(`${p.id}|${sh}`) ?? 0}</td>)}
             <td className={'band-' + (f?.band ?? 'white')}>{f?.pct != null ? Math.round(f.pct) : 'ما سجّلش'}</td>
           </tr>
         })}
       </tbody></table></div>
   )
-}
+})
 
-function Prefs({ state, write, act }: any) {
+function Prefs({ state, roomId, write, act }: any) {
   const [filter, setFilter] = useState('all')
-  const submitted = new Set(state.submissions.map((s: any) => s.personId))
-  const cells = state.prefs.filter((p: PrefCell) => p.shift)
-  const demand = (s: Shift) => cells.filter((p: PrefCell) => p.shift === s).length
+  const [busy, setBusy] = useState(false)
+  const [preview, setPreview] = useState<any>(null) // dry-run import result
+  const [pendingCsv, setPendingCsv] = useState('')
+  const [pendingName, setPendingName] = useState('')
+  const fileRef = useRef<HTMLInputElement>(null)
+  const submitted = useMemo(() => new Set(state.submissions.map((x: any) => x.personId)),
+    [state.submissions])
+  const cells = useMemo(() => state.prefs.filter((x: PrefCell) => x.shift), [state.prefs])
+  const demand = (sh: Shift) => cells.filter((x: PrefCell) => x.shift === sh).length
+  const gridState = useMemo(() => ({ ...state, people: state.people.filter((p: Person) =>
+    filter === 'all' ? true : filter === 'submitted' ? submitted.has(p.id)
+      : filter === 'unlisted' ? p.reviewStatus === 'pending'
+        : filter === 'not' ? !submitted.has(p.id)
+        : state.prefs.some((x: PrefCell) => x.personId === p.id && x.unavailable)) }),
+    [state, filter, submitted])
+  const base = `/api/rooms/${roomId}/projects/${state.project.id}`
+
+  async function exportCsv() {
+    setBusy(true)
+    try {
+      await downloadAuthed(`${base}/preferences.csv`, `preferences-${state.project.month}.csv`)
+      toast('اتنزّل ملف الرغبات CSV — عدّله أو ادّيه لذكاء اصطناعي يحسّنه وبعدين استورده تاني')
+    } catch (e: any) { toast(e.message, 'err') } finally { setBusy(false) }
+  }
+  async function pickFile(file: File) {
+    setBusy(true)
+    try {
+      const csv = await file.text()
+      setPendingCsv(csv); setPendingName(file.name)
+      try {
+        setPreview(await api(`${base}/preferences/import`, { body: { csv, dryRun: true } }))
+      } catch (e: any) {
+        // Validation failures may come back as 4xx with the same payload.
+        if (e.data && (e.data.errors || e.data.diff)) setPreview(e.data)
+        else throw e
+      }
+    } catch (e: any) { toast(e.message, 'err') } finally {
+      setBusy(false)
+      if (fileRef.current) fileRef.current.value = ''
+    }
+  }
+  async function applyImport() {
+    setBusy(true)
+    try {
+      const r = await act(() => api(`${base}/preferences/import`,
+        { body: { csv: pendingCsv, dryRun: false } }),
+        'اتطبّق الاستيراد — الرغبات اتحدّثت من ملف CSV.')
+      if (r && r.ok === false) { setPreview(r); toast('الملف فيه أخطاء، مفيش حاجة اتطبّقت', 'err'); return }
+      setPreview(null); setPendingCsv('')
+    } catch (e: any) {
+      if (e.data && (e.data.errors || e.data.diff)) setPreview(e.data)
+    } finally { setBusy(false) }
+  }
+  const cellLabel = (v: any) =>
+    v == null || v === '' ? 'فاضي' : String(v).toUpperCase() === 'OFF' ? 'مش متاح (OFF)'
+      : `${shiftName(state.cfg, String(v))} (${v})`
+  const diff: any[] = preview?.diff ?? []
+  const errors: any[] = preview?.errors ?? []
+  const totalChanges = diff.reduce((n, d) => n + (d.changes?.length ?? 0), 0)
+
   return (
     <div className="card">
-      <h2>الرغبات زي ما اتسجلت</h2>
+      <div className="card-head">
+        <h2>الرغبات زي ما اتسجلت</h2>
+        <div className="row">
+          <button className="btn small secondary" disabled={busy} onClick={exportCsv}>
+            <Icon name="download" size={16} /> تصدير CSV</button>
+          {write && <>
+            <input ref={fileRef} type="file" accept=".csv,text/csv" hidden
+              aria-label="اختيار ملف CSV للاستيراد"
+              onChange={(e) => e.target.files?.[0] && pickFile(e.target.files[0])} />
+            <button className="btn small" disabled={busy} onClick={() => fileRef.current?.click()}>
+              <Icon name="upload" size={16} /> {busy ? 'بنراجع الملف…' : 'استيراد CSV'}</button>
+          </>}
+        </div>
+      </div>
       <p className="sub">سجّل {submitted.size} من {state.people.filter((p: Person) => !p.excluded).length} ·
-        {state.cfg.shiftTypes.map((s: string) => `طلبات ${shiftName(state.cfg, s)} ${demand(s)}`).join(' · ')} ·
+        {state.cfg.shiftTypes.map((sh: string) => `طلبات ${shiftName(state.cfg, sh)} ${demand(sh)}`).join(' · ')} ·
         ✕ = مش متاح. دوس على خلية عشان تعدّل رغبة الشخص (أدمن).</p>
+      <details className="help" style={{ margin: '0 0 14px' }}>
+        <summary>إزاي أعدّل الرغبات بملف CSV (أو أديه لذكاء اصطناعي)؟</summary>
+        <ol>
+          <li>دوس «تصدير CSV» — هينزل ملف فيه سطر لكل طالب وأعمدة <code dir="ltr">day_01</code> لحد آخر يوم في الشهر،
+            وفي أوله سطور تعليمات بتبدأ بـ <code dir="ltr">#</code> سيبها زي ما هي.</li>
+          <li>عدّل الملف بنفسك في Excel، أو ادّيه لأي ذكاء اصطناعي وقوله يحسّن توزيع الرغبات
+            عشان نسبة التحقيق تعلى، وبعدين خد الملف المعدّل واستورده من «استيراد CSV».</li>
+          <li><b>ما تغيّرش عمود <code dir="ltr">student_code</code> أبدًا</b> — هو اللي بيربط كل سطر بصاحبه.
+            وما تضيفش أو تحذفش أعمدة الأيام. أعمدة <code dir="ltr">listed/excluded/pinned/custom_quotas</code>
+            للعرض بس — تعديلها من التطبيق، وصفوف المثبّتين (<code dir="ltr">pinned=1</code>) مقفولة:
+            أي تغيير فيها بيرفض الاستيراد كله.</li>
+          <li>قيمة كل يوم واحدة من: {state.cfg.shiftTypes.map((sh: string) =>
+            `${sh} = ${shiftName(state.cfg, sh)}`).join('، ')}، أو <code dir="ltr">OFF</code> = مش متاح،
+            أو فاضية = مفيش رغبة في اليوم ده.</li>
+          <li>قبل ما أي حاجة تتطبّق، هنوريك معاينة: كل طالب هيتغيّر في إيه بالظبط، وأي أخطاء في الملف سطر سطر.
+            إنت اللي بتأكد التطبيق.</li>
+        </ol>
+        <div className="scrollx"><table dir="ltr" style={{ minWidth: 520 }}>
+          <thead><tr><th>student_code</th><th>student_name</th><th>day_01</th><th>day_02</th><th>day_03</th><th>…</th></tr></thead>
+          <tbody><tr><td>K-001</td><td>مثال</td>
+            <td>{state.cfg.shiftTypes[0] ?? 'M'}</td><td>OFF</td><td></td><td>…</td></tr></tbody>
+        </table></div>
+      </details>
       <div className="row" style={{ marginBottom: 10 }}>
         <select style={{ maxWidth: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">الكل</option><option value="submitted">سجّل بس</option>
@@ -755,12 +1053,7 @@ function Prefs({ state, write, act }: any) {
           <option value="not">ما سجّلش</option><option value="off">عنده مش متاح</option>
         </select>
       </div>
-      <Grid state={{ ...state, people: state.people.filter((p: Person) =>
-        filter === 'all' ? true : filter === 'submitted' ? submitted.has(p.id)
-          : filter === 'unlisted' ? p.reviewStatus === 'pending'
-            : filter === 'not' ? !submitted.has(p.id)
-            : state.prefs.some((x: PrefCell) => x.personId === p.id && x.unavailable)) }}
-        cells={cells} showUnavail
+      <Grid state={gridState} cells={cells} showUnavail
         onCell={write ? async (p: Person, d: number) => {
           const cur = state.prefs.find((x: PrefCell) => x.personId === p.id && x.day === d)
           const order: Array<Shift | 'off' | null> = [...state.cfg.shiftTypes, 'off', null]
@@ -772,22 +1065,284 @@ function Prefs({ state, write, act }: any) {
           else if (nextVal) entries.push({ day: d, shift: nextVal })
           await act(() => api(`/api/projects/${state.project.id}/preferences`, { body: { personId: p.id, entries } })).catch(() => {})
         } : undefined} />
+
+      {preview && <>
+        <div className="scrim" onClick={() => !busy && setPreview(null)} />
+        <div className="modal-card wide" role="dialog" aria-modal="true" aria-label="معاينة استيراد CSV">
+          <div className="card-head">
+            <h2>معاينة الاستيراد{pendingName ? ` — ${pendingName}` : ''}</h2>
+            <button className="btn small secondary" disabled={busy}
+              onClick={() => setPreview(null)}>إغلاق</button>
+          </div>
+          {errors.length > 0
+            ? <div className="msg err">فيه {errors.length} خطأ في الملف — صلّحهم واستورد تاني.
+                مفيش حاجة هتتطبّق طول ما فيه أخطاء.</div>
+            : totalChanges > 0
+              ? <div className="msg ok">الملف سليم. هيتغيّر {totalChanges} يوم عند {diff.length} طالب.
+                  راجع التغييرات تحت وبعدين أكّد التطبيق.</div>
+              : <div className="msg warn">الملف سليم بس مفيش أي تغيير عن الرغبات الحالية.</div>}
+          {errors.length > 0 && (
+            <div className="scrollx" style={{ marginBottom: 14 }}><table>
+              <thead><tr><th>السطر</th><th>الكود</th><th>الخطأ</th></tr></thead>
+              <tbody>{errors.map((e: any, i: number) => (
+                <tr key={i}><td>{e.row ?? '—'}</td>
+                  <td dir="ltr" style={{ textAlign: 'right' }}>{e.code ?? '—'}</td>
+                  <td>{e.message ?? String(e)}</td></tr>
+              ))}</tbody></table></div>
+          )}
+          {diff.filter((d) => d.changes?.length).map((d: any, i: number) => (
+            <div key={d.code ?? i} className="diff-block">
+              <b>{d.name ?? d.code}</b>{' '}
+              <span className="small" dir="ltr">{d.code}</span>{' '}
+              <span className="badge grey">{d.changes.length} تغيير</span>
+              <div className="chip-row" style={{ margin: '8px 0 0' }}>
+                {d.changes.map((c: any, j: number) => (
+                  <span key={j} className="diff-chip">يوم {c.day}: {cellLabel(c.from)} ← {cellLabel(c.to)}</span>
+                ))}
+              </div>
+            </div>
+          ))}
+          <div className="action-grid" style={{ marginTop: 16 }}>
+            <button className="btn" disabled={busy || errors.length > 0 || totalChanges === 0}
+              onClick={applyImport}>
+              <Icon name="check" size={18} /> {busy ? 'بنطبّق…' : `أكّد وطبّق ${totalChanges} تغيير`}</button>
+            <button className="btn secondary" disabled={busy}
+              onClick={() => setPreview(null)}>إلغاء — ما تطبّقش حاجة</button>
+          </div>
+        </div>
+      </>}
     </div>
   )
 }
 
-function Builder({ state, write, act }: any) {
+const INTEGRITY_STATUS: Record<string, { label: string; cls: string; icon: string }> = {
+  pass: { label: 'سليم — جاهز للنشر', cls: 'ok', icon: 'shield' },
+  ok: { label: 'سليم — جاهز للنشر', cls: 'ok', icon: 'shield' },
+  warnings: { label: 'فيه تحذيرات — راجعها قبل النشر', cls: 'warn', icon: 'alert' },
+  warning: { label: 'فيه تحذيرات — راجعها قبل النشر', cls: 'warn', icon: 'alert' },
+  blocking: { label: 'فيه مشاكل مانعة — ما تنشرش دلوقتي', cls: 'bad', icon: 'alert' },
+  blocked: { label: 'فيه مشاكل مانعة — ما تنشرش دلوقتي', cls: 'bad', icon: 'alert' },
+  fail: { label: 'فيه مشاكل مانعة — ما تنشرش دلوقتي', cls: 'bad', icon: 'alert' },
+}
+const BASIS_AR: Record<string, string> = {
+  assignments: 'على الروستر المبني الحالي', assignment: 'على الروستر المبني الحالي',
+  preferences: 'على الرغبات المسجلة (لسه ما اتبناش روستر)', prefs: 'على الرغبات المسجلة',
+  draft: 'على مسودة الروستر', published: 'على الروستر المنشور',
+}
+const SEVERITY_AR: Record<string, string> = {
+  blocking: 'مانعة', block: 'مانعة', error: 'مانعة', critical: 'مانعة',
+  warning: 'تحذيرات', warn: 'تحذيرات', info: 'ملاحظات',
+}
+const ISSUE_TYPE_AR: Record<string, string> = {
+  coverage_under: 'تغطية ناقصة', coverage_over: 'تغطية زايدة',
+  quota_deficit: 'حصة ناقصة', quota_excess: 'حصة زايدة',
+  hard_rule: 'قاعدة صلبة', pinned_conflict: 'تعارض تثبيت',
+  excluded_assigned: 'مستبعد ومتعيّن', pending_unlisted: 'مش في القائمة',
+  unassigned: 'من غير شيفتات',
+}
+const severityRank = (sev: string) =>
+  ['blocking', 'block', 'error', 'critical'].includes(sev) ? 0
+    : ['warning', 'warn'].includes(sev) ? 1 : 2
+
+/** Normalise per-shift / per-person fulfilment of unknown exact shape
+ *  (array of rows, or object keyed by shift/person) into row arrays. */
+function fulfilmentRows(raw: any, keyField: string): any[] {
+  if (Array.isArray(raw)) return raw
+  if (raw && typeof raw === 'object')
+    return Object.entries(raw).map(([k, v]: [string, any]) =>
+      typeof v === 'number' ? { [keyField]: k, pct: v } : { [keyField]: k, ...(v ?? {}) })
+  return []
+}
+
+const IntegrityPanel = memo(function IntegrityPanel(
+  { state, roomId, write, act, onStatus }: any) {
+  const [data, setData] = useState<any>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [applying, setApplying] = useState<string>('')
+  const [showAllPeople, setShowAllPeople] = useState(false)
+  const base = `/api/rooms/${roomId}/projects/${state.project.id}/integrity`
+
+  const check = useCallback(async () => {
+    setLoading(true); setError('')
+    try {
+      const r = await api(base)
+      setData(r); onStatus?.(r.status)
+    } catch (e: any) { setError(e.message); onStatus?.(null) }
+    finally { setLoading(false) }
+  }, [base])
+  // Re-check whenever the roster version changes (build / manual edit / apply).
+  useEffect(() => { check() }, [check, state.project.version])
+
+  const status = INTEGRITY_STATUS[String(data?.status ?? '').toLowerCase()]
+  const issues: any[] = data?.issues ?? []
+  const grouped = useMemo(() => {
+    const m = new Map<string, any[]>()
+    for (const i of issues) {
+      const sev = String(i.severity ?? 'info').toLowerCase()
+      if (!m.has(sev)) m.set(sev, [])
+      m.get(sev)!.push(i)
+    }
+    return [...m.entries()].sort((a, b) => severityRank(a[0]) - severityRank(b[0]))
+  }, [issues])
+  const ful = data?.fulfilment ?? {}
+  const perShift = fulfilmentRows(ful.perShift, 'shift')
+  const perPerson = fulfilmentRows(ful.perPerson, 'personId')
+  const nameOf = (row: any) => row.name ?? row.fullName ??
+    state.people.find((p: Person) => p.id === row.personId)?.fullName ?? row.code ?? row.personId ?? ''
+  const suggestions: any[] = data?.suggestions ?? []
+
+  async function applySuggestion(sug: any) {
+    if (!confirm(`تطبيق الاقتراح ده؟\n\n${sug.description ?? ''}\n\nهيتغيّر الروستر الحالي، وتقدر تعيد البناء من الرغبات أي وقت.`)) return
+    setApplying(String(sug.id ?? sug.description))
+    try {
+      await act(() => api(`${base}/apply`, { body: { suggestion: sug } }),
+        'اتطبّق الاقتراح — بنعيد فحص السلامة.')
+      await check()
+    } catch { /* toast shown by act */ } finally { setApplying('') }
+  }
+
+  return (
+    <div className={'integrity-panel ' + (status?.cls ?? '')}>
+      <div className="card-head" style={{ marginBottom: 8 }}>
+        <h2 style={{ margin: 0 }}><Icon name="shield" size={20} /> فحص سلامة الروستر</h2>
+        <button className="btn small secondary" disabled={loading} onClick={check}>
+          <Icon name="refresh" size={16} /> {loading ? 'بنفحص…' : 'أعد الفحص'}</button>
+      </div>
+      {loading && !data && <><div className="skeleton" /><div className="skeleton" style={{ width: '70%' }} /></>}
+      {error && <div className="msg err">فحص السلامة ما اشتغلش: {error}
+        <br /><button className="btn small secondary" style={{ marginTop: 8 }} onClick={check}>جرّب تاني</button></div>}
+      {data && <>
+        <div className={'integrity-status ' + (status?.cls ?? 'warn')} role="status">
+          <Icon name={status?.icon ?? 'alert'} size={26} />
+          <div className="grow">
+            <b>{status?.label ?? `حالة الفحص: ${data.status}`}</b>
+            <div className="small">
+              الفحص {BASIS_AR[String(data.basis ?? '').toLowerCase()] ?? (data.basis ? `(${data.basis})` : '')}
+              {' '}· {issues.length} ملاحظة
+              {ful.overallPct != null && <> · نسبة التحقيق العامة <b>{ful.overallPct}%</b></>}
+            </div>
+          </div>
+          {ful.overallPct != null && <div className="integrity-pct">{ful.overallPct}%</div>}
+        </div>
+        {ful.overallPct != null &&
+          <div className="progress" style={{ margin: '12px 0' }}>
+            <i style={{ width: Math.min(100, Math.max(0, ful.overallPct)) + '%' }} /></div>}
+
+        {grouped.map(([sev, list]) => (
+          <div key={sev} className="issue-group">
+            <h3 style={{ margin: '14px 0 6px' }}>
+              <span className={'badge ' + (severityRank(sev) === 0 ? 'bad' : severityRank(sev) === 1 ? 'warn' : 'grey')}>
+                {SEVERITY_AR[sev] ?? sev} ({list.length})</span></h3>
+            <ul className="issue-list">
+              {list.map((i: any, idx: number) => (
+                <li key={idx}>
+                  {i.type && <span className="badge grey">{ISSUE_TYPE_AR[i.type] ?? i.type}</span>}{' '}
+                  {i.code && <span className="badge grey" dir="ltr">{i.code}</span>}{' '}
+                  {i.message ?? i.description ?? String(i)}
+                  {(i.personName || i.name) && <> — <b>{i.personName ?? i.name}</b></>}
+                  {i.day != null && <> · يوم {i.day}</>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        {!issues.length && <p className="msg ok">مفيش أي ملاحظات — التغطية والحصص والقواعد كلها سليمة.</p>}
+
+        {perShift.length > 0 && <>
+          <h3>نسبة التحقيق لكل شيفت</h3>
+          <div className="shift-ful-grid">
+            {perShift.map((r: any, i: number) => {
+              const code = r.shift ?? r.shiftId ?? r.code ?? ''
+              return <div key={code || i} className="legend-card">
+                <b><span className="shift-dot" style={{ background: shiftColor(state.cfg, code) }} />
+                  {shiftName(state.cfg, code)}</b>
+                <div className="integrity-pct small-pct">{r.pct != null ? r.pct + '%' : '—'}</div>
+                {(r.matched != null || r.requested != null) &&
+                  <span className="small">{r.matched ?? '—'} من {r.requested ?? '—'} طلب اتحقق</span>}
+                {r.pct != null && <div className="bar" style={{ marginTop: 6 }}>
+                  <i className={bandOf(r.pct, state.cfg.bands)} style={{ width: Math.min(100, r.pct) + '%' }} /></div>}
+              </div>
+            })}
+          </div>
+        </>}
+
+        {perPerson.length > 0 && <>
+          <h3>نسبة التحقيق لكل طالب</h3>
+          <div className="scrollx"><table>
+            <thead><tr><th>الطالب</th><th>طلب</th><th>اتحقق</th><th>النسبة</th><th></th></tr></thead>
+            <tbody>
+              {(showAllPeople ? perPerson : perPerson.slice(0, 60)).map((r: any, i: number) => {
+                const band = r.band ?? bandOf(r.pct ?? null, state.cfg.bands)
+                return <tr key={r.personId ?? r.code ?? i}>
+                  <td>{nameOf(r)}</td><td>{r.requested ?? '—'}</td><td>{r.matched ?? '—'}</td>
+                  <td className={'band-' + band}>{r.pct != null ? r.pct + '%' : 'ما سجّلش'}</td>
+                  <td style={{ minWidth: 110 }}><div className="bar">
+                    <i className={band} style={{ width: Math.min(100, r.pct ?? 0) + '%' }} /></div></td>
+                </tr>
+              })}
+            </tbody></table></div>
+          {!showAllPeople && perPerson.length > 60 &&
+            <button className="btn secondary big" style={{ marginTop: 10 }}
+              onClick={() => setShowAllPeople(true)}>ورّيني الكل ({perPerson.length})</button>}
+        </>}
+
+        {suggestions.length > 0 && <>
+          <h3><Icon name="wand" size={18} /> اقتراحات إصلاح</h3>
+          {suggestions.map((sug: any, i: number) => (
+            <div key={sug.id ?? i} className="suggestion">
+              <div className="grow">
+                <b>{sug.description ?? sug.title ?? 'اقتراح'}</b>
+                {(sug.preview ?? sug.impact ?? sug.details) &&
+                  <div className="small">{typeof (sug.preview ?? sug.impact ?? sug.details) === 'string'
+                    ? (sug.preview ?? sug.impact ?? sug.details)
+                    : JSON.stringify(sug.preview ?? sug.impact ?? sug.details)}</div>}
+                {!Array.isArray(sug.changes) && sug.day != null &&
+                  <div className="chip-row" style={{ margin: '8px 0 0' }}>
+                    <span className="diff-chip">يوم {sug.day}: {sug.fromShift ? shiftName(state.cfg, sug.fromShift) : 'فاضي'}
+                      {' '}← {sug.toShift ? shiftName(state.cfg, sug.toShift) : 'فاضي'}
+                      {sug.otherPersonId && <> · وتبديل مع طالب تاني: {sug.otherFromShift ? shiftName(state.cfg, sug.otherFromShift) : 'فاضي'}
+                        {' '}← {sug.otherToShift ? shiftName(state.cfg, sug.otherToShift) : 'فاضي'}</>}
+                    </span>
+                    {sug.improvement != null &&
+                      <span className="diff-chip">تحسين {sug.improvement}</span>}
+                  </div>}
+                {Array.isArray(sug.changes) && sug.changes.length > 0 &&
+                  <div className="chip-row" style={{ margin: '8px 0 0' }}>
+                    {sug.changes.map((c: any, j: number) => (
+                      <span key={j} className="diff-chip">
+                        {c.name ?? c.personName ?? ''}{c.day != null ? ` يوم ${c.day}` : ''}:
+                        {' '}{c.from ?? 'فاضي'} ← {c.to ?? 'فاضي'}</span>
+                    ))}
+                  </div>}
+              </div>
+              {write && <button className="btn small" disabled={!!applying}
+                onClick={() => applySuggestion(sug)}>
+                {applying === String(sug.id ?? sug.description) ? 'بنطبّق…' : 'طبّق الاقتراح'}</button>}
+            </div>
+          ))}
+        </>}
+      </>}
+    </div>
+  )
+})
+
+function Builder({ state, roomId, write, owner, act }: any) {
   const [includeUnlisted, setIncludeUnlisted] = useState(false)
+  const [integrityStatus, setIntegrityStatus] = useState<string | null>(null)
   const pending = state.unlistedPending ?? []
+  const pinnedPeople = state.people.filter((p: any) => p.pinned && !p.excluded)
   const cov = coverage(state.assignments, state.cfg, state.project.month)
   const ful = state.fulfilment.filter((f: any) => f.pct != null)
   const expected = ful.length ? Math.round(ful.reduce((s: number, f: any) => s + f.matched, 0) /
     Math.max(1, ful.reduce((s: number, f: any) => s + f.requested, 0)) * 100) : null
+  const blockingIntegrity = ['blocking', 'blocked', 'fail']
+    .includes(String(integrityStatus ?? '').toLowerCase())
   async function build(force = false, confirmOpen = false) {
     try {
       await act(() => api(`/api/projects/${state.project.id}/build`,
         { body: { force, confirmOpen, includeUnlisted } }),
-        'اتّبنى الروستر. راجع المخالفات والتغطية تحت.')
+        'اتّبنى الروستر. راجع فحص السلامة والمخالفات والتغطية تحت.')
     } catch (e: any) {
       if (e.data?.error === 'intake_open' && confirm(e.message + '\n\nابني على اللي موجود؟')) build(force, true)
       else if (e.data?.error === 'infeasible' && confirm(e.message + '\n\nتبني برضه على قد ما يقدر؟')) build(true, confirmOpen)
@@ -799,13 +1354,36 @@ function Builder({ state, write, act }: any) {
         <h2>البناء — النسخة v{state.project.version}</h2>
         {write && <div className="row">
           <button className="btn" onClick={() => build()}>ابني من الرغبات</button>
-          {state.project.status !== 'published' &&
-            <button className="btn secondary" onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'published' } }), 'اتنشر.')}>انشر</button>}
+          {state.project.status !== 'published' && (blockingIntegrity && owner
+            ? <button className="btn danger"
+                title="النشر رغم المشاكل المانعة — هيتسجل في السجل بالمشاكل"
+                onClick={() => {
+                  if (confirm('فيه مشاكل مانعة في فحص السلامة. تنشر بالقوة؟ النشر القسري هيتسجل في السجل بالمشاكل دي.'))
+                    act(() => api(`/api/projects/${state.project.id}/status`,
+                      { body: { status: 'published', force: true } }), 'اتنشر بالقوة واتسجل في السجل.')
+                }}>انشر بالقوة — مشاكل مانعة</button>
+            : <button className={'btn ' + (blockingIntegrity ? 'danger' : 'secondary')}
+                disabled={blockingIntegrity}
+                title={blockingIntegrity ? 'فيه مشاكل مانعة في فحص السلامة — صلّحها الأول (المالك بس يقدر ينشر بالقوة)' : undefined}
+                onClick={() => act(() => api(`/api/projects/${state.project.id}/status`, { body: { status: 'published' } }), 'اتنشر.')}>
+                {blockingIntegrity ? 'النشر مقفول — مشاكل مانعة' : 'انشر'}</button>)}
         </div>}
       </div>
+      {blockingIntegrity && state.project.status !== 'published' &&
+        <div className="msg err">فحص السلامة لقى مشاكل مانعة.
+          صلّحها من الاقتراحات أو التعديل اليدوي تحت وبعدين أعد الفحص
+          {owner ? ' — أو انشر بالقوة وهيتسجل في السجل.' : ' — النشر مقفول لحد ما تتصلّح (المالك بس يقدر ينشر بالقوة).'}</div>}
+      <IntegrityPanel state={state} roomId={roomId} write={write} act={act}
+        onStatus={setIntegrityStatus} />
       <p className="sub"><b>{state.violations.length} مخالفة</b> · {cov.filter((c) => c.state !== 'in').length} يوم/شيفت بره النطاق
         {expected != null && <> · نسبة تحقيق متوقعة {expected}%</>} · الخلية بإطار أحمر = اتغيّرت عن الرغبة.
         دوس على خلية لتغييرها يدويًا (القواعد الصلبة بتتراجع مع كل تعديل وبيتسجل في السجل).</p>
+      {pinnedPeople.length > 0 && (
+        <div className="msg warn"><Icon name="pin" size={16} /> مثبّت ({pinnedPeople.length}):
+          {' '}{pinnedPeople.map((p: Person) => p.fullName).join('، ')}.
+          أيامهم مقفولة في الجدول وما بتتعدلش يدويًا ولا في البناء —
+          فك التثبيت من تبويب «الناس» لو عايز تغيّرهم.</div>
+      )}
       <div className={'msg ' + (state.feasibility.ok ? 'ok' : 'err')}>{state.feasibility.lines.join('\n')}</div>
       {pending.length > 0 && (
         <div className="review-panel" style={{ marginBottom: 16 }}>
@@ -818,14 +1396,18 @@ function Builder({ state, write, act }: any) {
             ضمّنهم في البناء ده رغم إنهم لسه مش معتمدين (هيبانوا مميّزين في الجدول)</label>
         </div>
       )}
-      {(state.cfg.shiftTypes as Shift[]).map((s) => (
-        <div key={s}><h3>تغطية {shiftName(state.cfg, s)}</h3><div className="covbar">
-          {cov.filter((c) => c.shift === s).map((c) => (
+      {(state.cfg.shiftTypes as Shift[]).map((sh) => (
+        <div key={sh}><h3>تغطية {shiftName(state.cfg, sh)}</h3><div className="covbar">
+          {cov.filter((c) => c.shift === sh).map((c) => (
             <div key={c.day} className={'covday ' + (c.state === 'in' ? '' : c.state)}>{c.day}<br /><b>{c.count}</b><br />{c.min}–{c.max}</div>
           ))}</div></div>
       ))}
-      <Grid state={state} cells={state.assignments} showUnavail
+      <Grid state={state} cells={state.assignments} showUnavail lockPinned
         onCell={write ? async (p: Person, d: number, c: AssignCell | undefined) => {
+          if ((p as any).pinned) {
+            toast(`${p.fullName} مثبّت — أيامه ما بتتعدلش يدويًا. فك التثبيت من تبويب الناس الأول.`, 'warn')
+            return
+          }
           const order: Array<Shift | null> = [...state.cfg.shiftTypes, null]
           const nextVal = order[(order.indexOf(c?.shift ?? null) + 1) % order.length]
           const assignments = state.assignments.filter((a: AssignCell) => !(a.personId === p.id && a.day === d))
@@ -871,7 +1453,8 @@ function Violations({ state, owner, act }: any) {
   )
 }
 
-function Exports({ state, write, owner, act }: any) {
+function Exports({ state, roomId, roomName, write, owner, act }: any) {
+  const [doctorBusy, setDoctorBusy] = useState(false)
   const [diff, setDiff] = useState<any>(null)
   const [violations, setViolations] = useState<any[]>([])
   const [reason, setReason] = useState('')
@@ -882,6 +1465,40 @@ function Exports({ state, write, owner, act }: any) {
     if (!res.ok) { alert('التصدير فشل'); return }
     download(`roster-${state.project.month}.xlsx`, await res.blob())
     await act(async () => ({}), 'اتصدّر ملف xlsx برقم نسخة جديد.')
+  }
+  async function downloadDoctor() {
+    setDoctorBusy(true)
+    try {
+      // Lazy: the XLSX writer only downloads when someone exports.
+      const mod = await import('./doctor-xlsx.ts')
+      const byPerson = new Map<string, Array<{ day: number; shift: string; custom?: boolean }>>()
+      for (const a of state.assignments) {
+        if (!byPerson.has(a.personId)) byPerson.set(a.personId, [])
+        byPerson.get(a.personId)!.push({ day: a.day, shift: a.shift, custom: a.source === 'manual' })
+      }
+      mod.downloadDoctorXlsx({
+        roomName: roomName ?? 'الروستر',
+        month: state.project.month,
+        version: state.project.version,
+        generatedLabel: new Date().toISOString().slice(0, 10),
+        daysInMonth: daysInMonthOf(state.project.month),
+        shiftTypes: state.cfg.shifts ?? state.cfg.shiftTypes,
+        people: state.people.map((p: any) => ({
+          code: p.code, name: p.fullName, excluded: p.excluded, reviewStatus: p.reviewStatus,
+          pinned: !!p.pinned,
+          custom: normalizeCustom(p.custom) ? 'قواعد خاصة' : undefined,
+          assignments: byPerson.get(p.id) ?? [],
+        })),
+      })
+      toast('اتنزّل ملف Excel للدكتور — الروستر النهائي وكشف الأسماء')
+    } catch (e: any) {
+      // Fallback: server-side doctor.xlsx if the client module fails.
+      try {
+        await downloadAuthed(`/api/rooms/${roomId}/projects/${state.project.id}/doctor.xlsx`,
+          `roster-doctor-${state.project.month}.xlsx`)
+        toast('اتنزّل ملف Excel للدكتور')
+      } catch { toast('تصدير ملف الدكتور فشل: ' + e.message, 'err') }
+    } finally { setDoctorBusy(false) }
   }
   async function openPdf(kind: string) {
     const res = await fetch(`/api/projects/${state.project.id}/pdf?kind=${kind}`,
@@ -910,11 +1527,15 @@ function Exports({ state, write, owner, act }: any) {
       <p className="sub">كل تصدير برقم نسخة واسم الغرفة والشهر في أول سطر. أرقام الموبايل ما بتطلعش في أي ملف.</p>
       <div className="row">
         <button className="btn" onClick={downloadXlsx}>نزّل xlsx (5 شيتات)</button>
+        <button className="btn secondary" disabled={doctorBusy} onClick={downloadDoctor}>
+          <Icon name="file" size={18} /> {doctorBusy ? 'بنجهّز الملف…' : 'Excel للدكتور'}</button>
         <button className="btn secondary" onClick={() => openPdf('day-by-day')}>PDF يوم بيوم</button>
         <button className="btn secondary" onClick={() => openPdf('fulfilment')}>PDF نسبة التحقيق</button>
         <button className="btn secondary" onClick={() => openPdf('before-after')}>PDF قبل وبعد</button>
       </div>
-      <p className="small">الـ PDF بيفتح صفحة جاهزة للطباعة (عشان العربي يطلع مظبوط) — اختار «حفظ كـ PDF».</p>
+      <p className="small">الـ PDF بيفتح صفحة جاهزة للطباعة (عشان العربي يطلع مظبوط) — اختار «حفظ كـ PDF».
+        «Excel للدكتور» هو النسخة الرسمية للتوقيع: الروستر النهائي ملوّن + كشف أسماء،
+        والمثبّت باين بإطار تقيل وملاحظة.</p>
       {write && <>
         <h3>استيراد ملف راجع من Excel</h3>
         <label className="file-btn">

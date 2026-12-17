@@ -198,11 +198,50 @@ export function maternityKioskConfig(): RoomConfig {
   return c
 }
 
+/** Per-person custom rules (round 4): quota overrides per shift code,
+ *  rule-code exemptions (e.g. ['R-05']), and the written reason. Stored as
+ *  JSON on people.custom_json; null/absent = room defaults apply. */
+export interface PersonCustom {
+  quotas: Record<string, number>
+  exemptions: string[]
+  reason?: string
+}
 export interface Person {
   id: string; code: string; fullName: string; phone?: string | null
   protected?: boolean; mirrorOf?: string | null; mirrorTolerance?: number; excluded?: boolean
   listed?: boolean; reviewStatus?: string; source?: string; excludeReason?: string | null
+  pinned?: boolean; custom?: PersonCustom | null; hasInvite?: boolean
 }
+/** Parse stored custom_json (string) or an incoming object; null if empty/invalid. */
+export function parseCustom(input: unknown): PersonCustom | null {
+  let raw: any = input
+  if (typeof raw === 'string') { try { raw = JSON.parse(raw) } catch { return null } }
+  if (!raw || typeof raw !== 'object') return null
+  const quotas: Record<string, number> = {}
+  if (raw.quotas && typeof raw.quotas === 'object')
+    for (const [k, v] of Object.entries(raw.quotas)) {
+      const n = Number(v)
+      if (Number.isFinite(n)) quotas[String(k).toUpperCase()] = Math.max(0, Math.round(n))
+    }
+  const exemptions: string[] = Array.isArray(raw.exemptions)
+    ? [...new Set<string>(raw.exemptions.map((x: unknown) => String(x).trim().toUpperCase()).filter(Boolean))]
+    : []
+  const reason = typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : undefined
+  if (!Object.keys(quotas).length && !exemptions.length && !reason) return null
+  return { quotas, exemptions, ...(reason ? { reason } : {}) }
+}
+/** Effective per-person quotas: room quotas with the person's overrides on top. */
+export function effectiveQuotas(
+  base: Partial<Record<string, number>>, person?: { custom?: PersonCustom | null } | null,
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(base)) if (v != null) out[k] = v
+  for (const [k, v] of Object.entries(person?.custom?.quotas ?? {})) out[k] = v
+  return out
+}
+export const customQuotasLabel = (custom?: PersonCustom | null): string =>
+  Object.entries(custom?.quotas ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`).join(';')
 export const isPendingUnlisted = (p: Person) => p.reviewStatus === 'pending'
 /** Human hours label; overnight shifts say so explicitly (Night 20:00-08:00). */
 export const shiftHoursLabel = (s: { start: string; end: string }) =>
@@ -244,27 +283,49 @@ export function bandOf(pct: number | null, bands = { greenAbove: 90, yellowMin: 
   if (pct >= bands.yellowMin && pct <= bands.yellowMax) return 'yellow'
   return 'white' // PRD §7.2 default: 80-90 and below 70 are white (now configurable)
 }
-export function fulfilment(people: Person[], prefs: PrefCell[], assignments: AssignCell[], submittedIds: Set<string>, bands?: RoomConfig['bands']): Fulfilment[] {
+export function fulfilment(people: Person[], prefs: PrefCell[], assignments: AssignCell[], submittedIds: Set<string>, bands?: RoomConfig['bands'], baseQuotas?: Partial<Record<string, number>>): Fulfilment[] {
   const aMap = new Map(assignments.map((a) => [`${a.personId}|${a.day}`, a.shift]))
   return people.map((p) => {
     const mine = prefs.filter((x) => x.personId === p.id && x.shift && !x.unavailable)
     if (!submittedIds.has(p.id) || mine.length === 0)
       return { personId: p.id, requested: mine.length, matched: 0, pct: null, band: 'none' as const }
-    const matched = mine.filter((x) => aMap.get(`${p.id}|${x.day}`) === x.shift).length
-    const pct = Math.round((matched / mine.length) * 1000) / 10
-    return { personId: p.id, requested: mine.length, matched, pct, band: bandOf(pct, bands) }
+    // Custom-quota aware: preferences beyond the person's effective quota for
+    // a shift (e.g. submitted before a quota was lowered) cannot be honoured,
+    // so they leave both numerator and denominator instead of capping the %.
+    const caps = effectiveQuotas(baseQuotas ?? {}, p)
+    const seen: Record<string, number> = {}
+    let requested = 0, matched = 0
+    for (const x of [...mine].sort((a, b) => a.day - b.day)) {
+      const cap = caps[x.shift!]
+      seen[x.shift!] = (seen[x.shift!] ?? 0) + 1
+      if (cap != null && seen[x.shift!] > cap) continue
+      requested++
+      if (aMap.get(`${p.id}|${x.day}`) === x.shift) matched++
+    }
+    if (requested === 0)
+      return { personId: p.id, requested: 0, matched: 0, pct: null, band: 'none' as const }
+    const pct = Math.round((matched / requested) * 1000) / 10
+    return { personId: p.id, requested, matched, pct, band: bandOf(pct, bands) }
   })
 }
 
-/** R-29 feasibility pre-flight (PRD §7.4): arithmetic before any build. */
-export function feasibility(peopleCount: number, cfg: RoomConfig, month: string): { ok: boolean; lines: string[] } {
+/** R-29 feasibility pre-flight (PRD §7.4): arithmetic before any build.
+ *  When `people` is given, supply honours per-person custom quotas. */
+export function feasibility(peopleCount: number, cfg: RoomConfig, month: string, people?: Person[]): { ok: boolean; lines: string[] } {
   const dim = daysInMonthOf(month)
   const lines: string[] = []
   let ok = true
+  const included = people?.filter((p) => !p.excluded)
+  const supplyOf = (sh: string) => included
+    ? included.reduce((s, p) => s + (effectiveQuotas(cfg.quotas, p)[sh] ?? 0), 0)
+    : peopleCount * (cfg.quotas[sh] ?? 0)
+  const totalSupply = cfg.shiftTypes.reduce((s, sh) => s + supplyOf(sh), 0)
   const totalQuota = cfg.shiftTypes.reduce((s, sh) => s + (cfg.quotas[sh] ?? 0), 0)
-  lines.push(`${peopleCount} شخص × ${totalQuota} شيفت = ${peopleCount * totalQuota} شيفت في الشهر.`)
+  lines.push(included && included.some((p) => p.custom?.quotas && Object.keys(p.custom.quotas).length)
+    ? `${included.length} شخص (بحصص مخصصة لبعضهم) = ${totalSupply} شيفت في الشهر.`
+    : `${peopleCount} شخص × ${totalQuota} شيفت = ${peopleCount * totalQuota} شيفت في الشهر.`)
   for (const sh of cfg.shiftTypes) {
-    const supply = peopleCount * (cfg.quotas[sh] ?? 0)
+    const supply = supplyOf(sh)
     const perDay = supply / dim
     let minSum = 0, maxSum = 0
     for (let d = 1; d <= dim; d++) { const r = dailyRange(cfg, month, d, sh); minSum += r.min; maxSum += r.max }

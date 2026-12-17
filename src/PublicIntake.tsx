@@ -2,17 +2,23 @@
 // Open link -> find your name -> pick days -> submit. No activation/edit
 // code to start/submit first time; an edit code is issued AFTER submission
 // and required (with name) to edit later. R-18 rank preserved, edits audited.
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, copyText, toast } from './api.ts'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { api, copyText, toast, normalizeCustom, RULE_LABELS } from './api.ts'
+import type { CustomRules } from './api.ts'
 import { validatePreferences, blocking } from './rules.ts'
 import type { DayEntry, Shift } from './rules.ts'
-import { WEEKDAYS_AR, weekdayOf, shiftName, shiftColor } from './domain.ts'
+import { WEEKDAYS_AR, weekdayOf, shiftName, shiftColor, normalizeConfig, daysInMonthOf, monthLabelOf } from './domain.ts'
 import { Icon, LogoMark, ThemeIcon } from './icons.tsx'
-import StudentDemo from './StudentDemo.tsx'
+const StudentDemo = lazy(() => import('./StudentDemo.tsx'))
 const hoursLabel = (s: any) => s ? `${s.start}–${s.end}${s.end <= s.start ? ' تاني يوم' : ''}` : ''
 
-export default function PublicIntake({ shareToken, theme, toggleTheme }:
-  { shareToken: string; theme?: string; toggleTheme?: () => void }) {
+/** Two entry points, one form:
+ *  - shareToken: public room link /r/:token (identify yourself first)
+ *  - inviteToken: personal link /invite/:token (pre-identified, custom
+ *    quotas/exemptions applied, submit goes to the invite endpoint) */
+export default function PublicIntake({ shareToken = '', inviteToken, theme, toggleTheme }:
+  { shareToken?: string; inviteToken?: string; theme?: string; toggleTheme?: () => void }) {
+  const invite = !!inviteToken
   const [info, setInfo] = useState<any>(null)
   const [error, setError] = useState('')
   const [name, setName] = useState(() => localStorage.getItem(`roster_name_${shareToken}`) ?? '')
@@ -31,6 +37,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   const [published, setPublished] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const [alreadySubmitted, setAlreadySubmitted] = useState(false)
+  const [custom, setCustom] = useState<CustomRules | null>(null)
   const [showDemo, setShowDemo] = useState(false)
   const maybeDemo = () => {
     if (!localStorage.getItem('roster_demo_seen')) setShowDemo(true)
@@ -39,8 +46,43 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   const searchTimer = useRef<any>(null)
 
   useEffect(() => {
-    api(`/api/public/${shareToken}`).then(setInfo).catch((e) => setError(e.message))
-  }, [shareToken])
+    if (!invite) {
+      api(`/api/public/${shareToken}`).then(setInfo).catch((e) => setError(e.message))
+      return
+    }
+    // Personal invite: {roomName, project, person, config, custom, existing}
+    api(`/api/invite/${inviteToken}`).then((r) => {
+      const project = r.project ?? {}
+      const month = project.month ?? r.month ?? new Date().toISOString().slice(0, 7)
+      const cfg = normalizeConfig(r.config ?? r.cfg ?? project.config ?? {})
+      const status = project.status ?? r.status
+      setInfo({
+        roomName: r.roomName ?? project.name ?? 'الروستر',
+        month, monthLabel: r.monthLabel ?? project.monthLabel ?? monthLabelOf(month),
+        daysInMonth: r.daysInMonth ?? project.daysInMonth ?? daysInMonthOf(month),
+        // Invite links are owner-issued catch-up links: they keep working
+        // after public intake closes (backend submit does not gate on it).
+        cfg, closed: !project,
+        inviteCatchUp: !!project && status !== 'intake_open',
+        intakeClosesAt: project.intakeClosesAt ?? r.intakeClosesAt,
+      })
+      const p = r.person ?? {}
+      setPerson({ id: p.id, name: p.name ?? p.fullName ?? '', unlisted: p.unlisted ?? p.reviewStatus === 'pending', pinned: !!p.pinned } as any)
+      setName(p.name ?? p.fullName ?? '')
+      setCustom(normalizeCustom(r.custom ?? p.custom))
+      const existing = r.existing ?? r.submission ??
+        (r.entries ? { entries: r.entries, submitted: true } : null)
+      const existingEntries: DayEntry[] = Array.isArray(existing) ? existing : (existing?.entries ?? [])
+      setEntries(existingEntries)
+      setAlreadySubmitted(!!(existing && !Array.isArray(existing) &&
+        (existing.submitted ?? existing.submittedAt ?? existingEntries.length)))
+      setCounts(r.counts ?? {})
+      if (project) maybeDemo()
+    }).catch((e) => setError(
+      e.status === 404 || e.status === 410
+        ? 'اللينك الخاص ده مش شغال — يمكن اتلغى أو اتعمل لينك جديد بداله. كلّم أدمن الغرفة يبعتلك لينكك الجديد، أو سجّل من لينك الغرفة العام لو معاك.'
+        : e.message))
+  }, [shareToken, inviteToken])
 
   // Resume after interruption: keep a local draft of picked days per person.
   useEffect(() => {
@@ -49,15 +91,21 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   }, [entries, person, shareToken])
 
   const cfg = useMemo(() => info ? {
-    shiftTypes: info.cfg.shiftTypes as Shift[], quotas: info.cfg.quotas,
+    shiftTypes: info.cfg.shiftTypes as Shift[],
+    // Personal custom quotas override the room quotas for this student.
+    quotas: { ...info.cfg.quotas, ...(custom?.quotas ?? {}) },
     maxShiftsPer7Days: info.cfg.maxShiftsPer7Days,
     maxConsecutiveDaysOff: info.cfg.maxConsecutiveDaysOff ?? 5,
     maxUnavailableDays: info.cfg.maxUnavailableDays, daysInMonth: info.daysInMonth,
     monthLabel: (info.monthLabel ?? '').split(' ')[0],
     shiftNames: Object.fromEntries((info.cfg.shifts ?? []).map((s: any) => [s.code, s.name])),
     restAfterShifts: (info.cfg.shifts ?? []).filter((s: any) => s.restAfter).map((s: any) => s.code),
-  } : null, [info])
-  const violations = useMemo(() => (cfg ? validatePreferences(entries, cfg) : []), [entries, cfg])
+  } : null, [info, custom])
+  const violations = useMemo(() => {
+    if (!cfg) return []
+    const exempt = new Set(custom?.exemptions ?? [])
+    return validatePreferences(entries, cfg).filter((v) => !exempt.has(v.code))
+  }, [entries, cfg, custom])
   const entryOf = (d: number) => entries.find((e) => e.day === d)
   const sName = (code: string) => shiftName(info?.cfg, code)
   const sColor = (code: string) => shiftColor(info?.cfg, code)
@@ -82,6 +130,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
       if (r.needsCode) { setNeedsCode(true); setName(r.person.name); setError(r.message); return }
       setNeedsCode(false)
       setPerson(r.person)
+      setCustom(normalizeCustom(r.custom ?? r.person?.custom ??
+        (r.customQuotas ? { quotas: r.customQuotas, exemptions: r.exemptions ?? [] } : null)))
       setAlreadySubmitted(!!r.submitted)
       if (!r.published) maybeDemo()
       localStorage.setItem(`roster_name_${shareToken}`, r.person.name)
@@ -104,6 +154,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
       if (r.needsCode) { setNeedsCode(true); setName(r.person.name); setError(r.message); return }
       setNeedsCode(false)
       setPerson(r.person)
+      setCustom(normalizeCustom(r.custom ?? r.person?.custom ??
+        (r.customQuotas ? { quotas: r.customQuotas, exemptions: r.exemptions ?? [] } : null)))
       setAlreadySubmitted(!!r.submitted)
       if (!r.published) maybeDemo()
       localStorage.setItem(`roster_name_${shareToken}`, r.person.name)
@@ -131,8 +183,10 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
     if (busy) return // double-tap safe; server is idempotent per person anyway
     setBusy(true); setError('')
     try {
-      const r = await api(`/api/public/${shareToken}/submit`,
-        { body: { personId: person!.id, name: person!.name, phone, editCode, entries } })
+      const r = invite
+        ? await api(`/api/invite/${inviteToken}/submit`, { body: { entries } })
+        : await api(`/api/public/${shareToken}/submit`,
+            { body: { personId: person!.id, name: person!.name, phone, editCode, entries } })
       setResult(r)
       localStorage.removeItem(`roster_draft_${shareToken}_${person!.id}`)
       toast('رغبتك وصلت')
@@ -149,7 +203,10 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
     <div className="skeleton" /><div className="skeleton" style={{ width: '80%' }} />
     <p className="small">بنجهّزلك صفحة التسجيل…</p></div></main>
 
-  const quotas = info.cfg.quotas as Partial<Record<Shift, number>>
+  const quotas = { ...info.cfg.quotas, ...(custom?.quotas ?? {}) } as Partial<Record<Shift, number>>
+  // Any explicitly-set custom quota is "special" even when the server has
+  // already applied it into cfg.quotas (invite / identify payloads do).
+  const customQuotaCodes = Object.keys(custom?.quotas ?? {})
   const countShift = (s: Shift) => entries.filter((e) => e.shift === s && !e.unavailable).length
   const offCount = entries.filter((e) => e.unavailable).length
   let max7 = 0
@@ -172,7 +229,9 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
         <i className={step >= 1 ? 'on' : ''} /><i className={step >= 2 ? 'on' : ''} /><i className={step >= 3 ? 'on' : ''} />
       </div>
       <p className="small" style={{ marginTop: -6 }}>
-        {step === 1 ? 'خطوة 1 من 3 — اكتب اسمك' : step === 2 ? 'خطوة 2 من 3 — اختار أيامك' : 'خطوة 3 من 3 — خلصنا'}
+        {step === 1 ? 'خطوة 1 من 3 — اكتب اسمك' : step === 2
+          ? (invite ? 'لينكك الخاص — اختار أيامك' : 'خطوة 2 من 3 — اختار أيامك')
+          : 'خطوة 3 من 3 — خلصنا'}
       </p>
 
       <div className="card">
@@ -182,7 +241,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
               <span className="chip" style={{ background: s.color }}>{s.code}</span>
               <b>{s.name}</b>
               <span className="hours">{hoursLabel(s)}</span>
-              {quotas[s.code] != null && <span className="small">حصتك {quotas[s.code]} في الشهر</span>}
+              {quotas[s.code] != null && <span className="small">حصتك {quotas[s.code]} في الشهر
+                {customQuotaCodes.includes(s.code) && <> <span className="badge">حصة خاصة ليك</span></>}</span>}
               {s.restAfter && <span className="small">بيقفل تاني يوم راحة</span>}
             </div>
           ))}
@@ -193,10 +253,31 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
           {info.intakeClosesAt && <><br />التسجيل بيقفل: {String(info.intakeClosesAt).replace('T', ' ').slice(0, 16)}</>}
           <br /><b>مفيش كود عشان تبدأ</b> — بعد ما تبعت هيطلعلك كود تعديل تحتفظ بيه لو عايز تعدّل بعدين.
         </p>
-        {info.closed && <div className="msg warn">التسجيل قفل. أي تعديل بقى من الأدمن — كلّمه على طول.</div>}
+        {info.closed && <div className="msg warn">{invite
+          ? 'لسه مفيش شهر مفتوح في الغرفة دي — كلّم الأدمن.'
+          : 'التسجيل قفل. أي تعديل بقى من الأدمن — كلّمه على طول.'}</div>}
+        {invite && info.inviteCatchUp && !result &&
+          <div className="msg warn">التسجيل العام قفل، بس لينكك الخاص لسه شغال — كمّل وابعت عادي.</div>}
         {error && <div className="msg err">{error}</div>}
+        {invite && person && !result && (
+          <div className="msg ok">ده لينكك الخاص يا {person.name} — متعرّف عليك خلاص، اختار أيامك على طول.
+            اللينك ده ليك إنت بس، ما تبعتهوش لحد تاني.
+            {(person as any).pinned && <> إنت <b>مثبّت</b> في الروستر — أيامك النهائية ما بتتغيّرش في البناء.</>}</div>
+        )}
+        {custom && !result && (
+          <div className="msg warn">
+            <b>عندك قواعد خاصة متظبطة ليك:</b>
+            {customQuotaCodes.length > 0 && <><br />حصصك: {customQuotaCodes
+              .map((c) => info.cfg.quotas?.[c] != null && info.cfg.quotas[c] !== custom.quotas[c]
+                ? `${sName(c)} ${custom.quotas[c]} بدل ${info.cfg.quotas[c]}`
+                : `${sName(c)} ${custom.quotas[c]}`).join(' · ')}</>}
+            {(custom.exemptions?.length ?? 0) > 0 && <><br />مستثنى من: {custom.exemptions
+              .map((r) => RULE_LABELS[r] ?? r).join(' · ')}</>}
+            {custom.reason && <><br />السبب: {custom.reason}</>}
+          </div>
+        )}
 
-        {!person && !result && (
+        {!invite && !person && !result && (
           <>
             <h2>إنت مين؟</h2>
             <div className="segmented" role="tablist" aria-label="نوع التسجيل">
@@ -295,7 +376,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
               {info.cfg.shiftTypes.map((s: Shift) => (
                 <span key={s} className={'counter' + (quotas[s] != null && countShift(s) >= quotas[s]! ? ' full' : '')}>
                   <span className="shift-dot" style={{ background: sColor(s), display: 'inline-block', width: 11, height: 11, marginInlineEnd: 6 }} />
-                  {sName(s)}: {countShift(s)}{quotas[s] != null ? ` من ${quotas[s]}` : ''}</span>
+                  {sName(s)}: {countShift(s)}{quotas[s] != null ? ` من ${quotas[s]}` : ''}
+                  {customQuotaCodes.includes(s) && <span className="badge">خاص</span>}</span>
               ))}
               <span className={'counter' + (offCount >= info.cfg.maxUnavailableDays ? ' full' : '')}>
                 مش متاح: {offCount} من {info.cfg.maxUnavailableDays}</span>
@@ -370,7 +452,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
           <li>أي مشكلة تانية: كلّم أدمن الغرفة.</li>
         </ul></details>
 
-      {showDemo && person && <StudentDemo onClose={closeDemo} />}
+      {showDemo && person && <Suspense fallback={null}><StudentDemo onClose={closeDemo} /></Suspense>}
       {dayOpen != null && (
         <>
           <div className="scrim" onClick={() => setDayOpen(null)} />

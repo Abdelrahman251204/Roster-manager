@@ -15,6 +15,7 @@ import type { Shift, DayEntry } from '../src/rules.ts'
 import {
   defaultConfig, daysInMonthOf, monthLabelOf, normalizeName, priorityRanks,
   feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts, similarNames, isPendingUnlisted, matchNameQuery,
+  parseCustom, effectiveQuotas, customQuotasLabel, dailyRange,
 } from '../src/domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from '../src/domain.ts'
 import { buildRoster, assignDepartments } from '../src/builder.ts'
@@ -73,6 +74,11 @@ async function migrate(env: Env) {
     'merged_into TEXT'])
     await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
   await env.DB.prepare('ALTER TABLE people ADD COLUMN exclude_reason TEXT').run().catch(() => {})
+  // Round 4 additive people columns (live-safe; existing rows get defaults).
+  for (const col of ['pinned INTEGER NOT NULL DEFAULT 0', 'custom_json TEXT', 'invite_token TEXT'])
+    await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
+  await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_people_invite_token ON people(invite_token)')
+    .run().catch(() => {})
   migrated = true
 }
 const all = async (env: Env, sql: string, ...binds: unknown[]) =>
@@ -106,6 +112,7 @@ const personOut = (p: any): Person => ({
   protected: !!p.protected, mirrorOf: p.mirror_of, mirrorTolerance: p.mirror_tolerance, excluded: !!p.excluded,
   listed: p.listed == null ? true : !!p.listed, excludeReason: p.exclude_reason ?? null,
   reviewStatus: p.review_status ?? 'listed', source: p.source ?? 'owner',
+  pinned: !!p.pinned, custom: parseCustom(p.custom_json), hasInvite: !!p.invite_token,
 })
 
 async function projectState(env: Env, projectId: string) {
@@ -145,6 +152,31 @@ function buildCfgOf(state: any) {
     },
   }
 }
+/** Rules config for one person: effective (custom) quotas + exemptions. */
+function rulesCfgFor(rulesCfg: any, person: Person) {
+  return { ...rulesCfg, quotas: effectiveQuotas(rulesCfg.quotas, person),
+    exemptions: person.custom?.exemptions ?? [] }
+}
+/** Public-form config with a person's custom quotas applied. */
+function publicCfgFor(cfg: RoomConfig, person?: Person | null) {
+  const quotas = effectiveQuotas(cfg.quotas, person)
+  return {
+    shiftTypes: cfg.shiftTypes, shiftHours: cfg.shiftHours, quotas,
+    shifts: cfg.shifts.map((sh) => ({ ...sh, quota: quotas[sh.code] ?? sh.quota })),
+    maxShiftsPer7Days: cfg.maxShiftsPer7Days, maxConsecutiveDaysOff: cfg.maxConsecutiveDaysOff,
+    maxUnavailableDays: cfg.maxUnavailableDays, daily: cfg.daily, allowEdits: cfg.intake.allowEdits,
+    custom: person?.custom ?? null, customQuotas: person?.custom?.quotas ?? {},
+    exemptions: person?.custom?.exemptions ?? [],
+  }
+}
+const cellKey = (a: { personId: string; day: number; shift: string }) => `${a.personId}|${a.day}|${a.shift}`
+/** Pinned people whose assignment set would change between two rosters. */
+function pinnedChanged(people: Person[], before: AssignCell[], after: AssignCell[]): Person[] {
+  const b = new Set(before.map(cellKey)), a = new Set(after.map(cellKey))
+  return people.filter((p) => p.pinned && (
+    before.some((x) => x.personId === p.id && !a.has(cellKey(x))) ||
+    after.some((x) => x.personId === p.id && !b.has(cellKey(x)))))
+}
 async function saveAssignments(env: Env, state: any, assignments: AssignCell[], version: number) {
   const stmts = [env.DB.prepare('DELETE FROM assignments WHERE project_id=?').bind(state.project.id),
     ...assignments.map((a) => env.DB.prepare(
@@ -153,6 +185,407 @@ async function saveAssignments(env: Env, state: any, assignments: AssignCell[], 
     env.DB.prepare('UPDATE projects SET roster_version=? WHERE id=?').bind(version, state.project.id)]
   if (env.DB.batch) await env.DB.batch(stmts)
   else for (const s of stmts) await s.run()
+}
+
+// ---- Round 4: integrity, suggestions, preferences CSV ---------------------
+interface IntegrityIssue {
+  severity: 'blocking' | 'warning'; type: string; code?: string; message: string
+  personId?: string; day?: number; shiftId?: string
+}
+interface Suggestion {
+  id: string; description: string; personId: string; day: number
+  fromShift: string | null; toShift: string | null
+  otherPersonId?: string; otherFromShift?: string | null; otherToShift?: string | null
+  improvement: number
+}
+
+function computeIntegrity(state: any) {
+  const { cfg, rulesCfg } = buildCfgOf(state)
+  const month: string = state.project.month
+  const dim = daysInMonthOf(month)
+  const people: Person[] = state.people
+  const submittedIds = new Set<string>(state.submissions.map((s: any) => s.person_id))
+  const basis: 'assignments' | 'preferences' = state.assignments.length ? 'assignments' : 'preferences'
+  const cells: AssignCell[] = basis === 'assignments' ? state.assignments
+    : state.prefs.filter((p: PrefCell) => p.shift && !p.unavailable)
+        .map((p: PrefCell) => ({ personId: p.personId, day: p.day, shift: p.shift! }))
+  const sev = basis === 'assignments' ? 'blocking' as const : 'warning' as const
+  const issues: IntegrityIssue[] = []
+  const isActive = (p: Person) => !p.excluded && p.reviewStatus !== 'pending' &&
+    p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged'
+  const dayCount = new Map<string, number>()
+  const personShift = new Map<string, number>()
+  const personCells = new Map<string, AssignCell[]>()
+  for (const c of cells) {
+    dayCount.set(`${c.day}|${c.shift}`, (dayCount.get(`${c.day}|${c.shift}`) ?? 0) + 1)
+    personShift.set(`${c.personId}|${c.shift}`, (personShift.get(`${c.personId}|${c.shift}`) ?? 0) + 1)
+    if (!personCells.has(c.personId)) personCells.set(c.personId, [])
+    personCells.get(c.personId)!.push(c)
+  }
+  // Coverage per day/shift (weekday-aware ranges).
+  for (let day = 1; day <= dim; day++) for (const shift of cfg.shiftTypes) {
+    const { min, max } = dailyRange(cfg, month, day, shift)
+    const n = dayCount.get(`${day}|${shift}`) ?? 0
+    if (n < min) issues.push({ severity: sev, type: 'coverage_under', code: 'R-20', day, shiftId: shift,
+      message: `ال${shiftName(cfg, shift)} يوم ${day} فيه ${n} والحد الأدنى ${min} (ناقص ${min - n}).` })
+    if (n > max) issues.push({ severity: sev, type: 'coverage_over', code: 'R-21', day, shiftId: shift,
+      message: `ال${shiftName(cfg, shift)} يوم ${day} فيه ${n} والحد الأقصى ${max} (زايد ${n - max}).` })
+  }
+  // Quota deficit/excess per person, custom-aware.
+  for (const p of people) {
+    if (!isActive(p) && !(personCells.get(p.id)?.length)) continue
+    if (p.excluded) continue
+    if ((p.custom?.exemptions ?? []).includes('R-22')) continue
+    const eff = effectiveQuotas(cfg.quotas, p)
+    for (const shift of cfg.shiftTypes) {
+      const quota = eff[shift] ?? 0
+      const n = personShift.get(`${p.id}|${shift}`) ?? 0
+      if (n < quota) issues.push({ severity: sev, type: 'quota_deficit', code: 'R-22',
+        personId: p.id, shiftId: shift,
+        message: `${p.fullName} ناقص ${quota - n} ${shiftName(cfg, shift)} (${n} من ${quota}).` })
+      if (n > quota) issues.push({ severity: sev, type: 'quota_excess', code: 'R-22',
+        personId: p.id, shiftId: shift,
+        message: `${p.fullName} زايد ${n - quota} ${shiftName(cfg, shift)} (${n} من ${quota}).` })
+    }
+  }
+  // Hard-rule violations.
+  const hardPersonIds = new Set<string>()
+  if (basis === 'assignments') {
+    const pinnedBaseline: Record<string, AssignCell[]> = {}
+    for (const p of people) if (p.pinned) pinnedBaseline[p.id] = personCells.get(p.id) ?? []
+    const violations = validateAssignments(people as any, cells as any, state.prefs, rulesCfg, {
+      firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null,
+      pinnedAssignments: pinnedBaseline,
+    })
+    for (const v of violations) {
+      if (['R-20', 'R-21', 'R-22', 'R-27'].includes(v.code)) continue // covered above/below
+      if (v.personId) hardPersonIds.add(v.personId)
+      issues.push({ severity: 'blocking',
+        type: v.code === 'R-32' ? 'pinned_conflict' : 'hard_rule', code: v.code,
+        personId: v.personId, day: v.day, message: v.message })
+    }
+  } else {
+    for (const p of people) {
+      if (!submittedIds.has(p.id) || p.excluded) continue
+      const entries = state.prefs.filter((x: PrefCell) => x.personId === p.id)
+        .map((x: PrefCell) => ({ day: x.day, shift: x.shift ?? undefined, unavailable: !!x.unavailable }))
+      for (const v of blocking(validatePreferences(entries, rulesCfgFor(rulesCfg, p)))) {
+        hardPersonIds.add(p.id)
+        issues.push({ severity: 'warning', type: 'hard_rule', code: v.code,
+          personId: p.id, day: v.day, message: `${p.fullName}: ${v.message}` })
+      }
+    }
+  }
+  // Unassigned / not submitted, pending unlisted, excluded-but-assigned.
+  for (const p of people) {
+    const mine = personCells.get(p.id) ?? []
+    if (p.excluded && mine.length)
+      issues.push({ severity: basis === 'assignments' ? 'blocking' : 'warning',
+        type: 'excluded_assigned', code: 'R-27', personId: p.id,
+        message: `${p.fullName} مستبعد ولسه عنده ${mine.length} ${basis === 'assignments' ? 'شيفت في الروستر' : 'رغبة مسجلة'}.` })
+    if (isPendingUnlisted(p))
+      issues.push({ severity: 'warning', type: 'pending_unlisted', personId: p.id,
+        message: `${p.fullName} سجّل وهو مش في القائمة ومستني مراجعة الأدمن${submittedIds.has(p.id) ? ' (رغبته وصلت)' : ''}.` })
+    if (isActive(p) && basis === 'assignments' && mine.length === 0 &&
+        Object.values(effectiveQuotas(cfg.quotas, p)).some((q) => q > 0))
+      issues.push({ severity: 'blocking', type: 'unassigned', personId: p.id,
+        message: `${p.fullName} مالوش أي شيفت في الروستر.` })
+    if (isActive(p) && basis === 'preferences' && !submittedIds.has(p.id))
+      issues.push({ severity: 'warning', type: 'unassigned', personId: p.id,
+        message: `${p.fullName} لسه ما سجّلش رغبته.` })
+  }
+  // Pinned conflicts: a pinned row that itself breaks quota/hard rules or is
+  // excluded — surfaced, never silently moved.
+  for (const p of people) {
+    if (!p.pinned) continue
+    const quotaBad = issues.some((i) => i.personId === p.id &&
+      (i.type === 'quota_deficit' || i.type === 'quota_excess'))
+    const already = issues.some((i) => i.personId === p.id && i.type === 'pinned_conflict')
+    if (!already && (quotaBad || hardPersonIds.has(p.id) || (p.excluded && (personCells.get(p.id)?.length ?? 0) > 0)))
+      issues.push({ severity: sev, type: 'pinned_conflict', code: 'R-32', personId: p.id,
+        message: `${p.fullName} مثبّت (pinned) وحالته فيها تعارض مع الحصة/القواعد — الروستر مش هيحرّكه، راجع تثبيته أو حصته المخصصة.` })
+  }
+  // Fulfilment (custom-quota aware via domain.fulfilment).
+  const ful = fulfilment(people, state.prefs, cells, submittedIds, cfg.bands, cfg.quotas)
+  const fulById = new Map(ful.map((f) => [f.personId, f]))
+  let reqTotal = 0, matchTotal = 0
+  for (const f of ful) if (f.pct != null) { reqTotal += f.requested; matchTotal += f.matched }
+  const cellSet = new Set(cells.map((c) => `${c.personId}|${c.day}|${c.shift}`))
+  const perShift = cfg.shiftTypes.map((shift) => {
+    const seen = new Map<string, number>()
+    let requested = 0, matched = 0
+    const mine = state.prefs.filter((x: PrefCell) => x.shift === shift && !x.unavailable && submittedIds.has(x.personId))
+      .sort((a: PrefCell, b: PrefCell) => a.day - b.day)
+    for (const x of mine) {
+      const person = people.find((p) => p.id === x.personId)
+      const cap = person ? effectiveQuotas(cfg.quotas, person)[shift] : undefined
+      const n = (seen.get(x.personId) ?? 0) + 1
+      seen.set(x.personId, n)
+      if (cap != null && n > cap) continue
+      requested++
+      if (cellSet.has(`${x.personId}|${x.day}|${shift}`)) matched++
+    }
+    return { shiftId: shift, requested, matched,
+      pct: requested ? Math.round((matched / requested) * 1000) / 10 : null }
+  })
+  const suggestions = basis === 'assignments'
+    ? suggestMoves(state, cfg, rulesCfg, cells, issues) : []
+  const blockingCount = issues.filter((i) => i.severity === 'blocking').length
+  const warningCount = issues.length - blockingCount
+  return {
+    status: blockingCount ? 'blocking' : warningCount ? 'warnings' : 'pass',
+    basis, issues, suggestions,
+    counts: { blocking: blockingCount, warnings: warningCount },
+    fulfilment: {
+      overallPct: reqTotal ? Math.round((matchTotal / reqTotal) * 1000) / 10 : null,
+      requested: reqTotal, matched: matchTotal,
+      perPerson: people.filter((p) => !p.excluded).map((p) => {
+        const f = fulById.get(p.id)
+        return { personId: p.id, name: p.fullName, pct: f?.pct ?? null,
+          band: f?.band ?? 'none', requested: f?.requested ?? 0, matched: f?.matched ?? 0 }
+      }),
+      perShift,
+    },
+  }
+}
+
+function suggestMoves(state: any, cfg: RoomConfig, rulesCfg: any,
+  cells: AssignCell[], issues: IntegrityIssue[]): Suggestion[] {
+  const month: string = state.project.month
+  const dim = daysInMonthOf(month)
+  const people: Person[] = state.people.filter((p: Person) =>
+    !p.excluded && p.reviewStatus !== 'pending' && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged')
+  const byId = new Map(people.map((p) => [p.id, p]))
+  const grid = new Map<string, string>() // personId|day -> shift
+  const dayCount = new Map<string, number>()
+  const personShift = new Map<string, number>()
+  for (const c of cells) {
+    grid.set(`${c.personId}|${c.day}`, c.shift)
+    dayCount.set(`${c.day}|${c.shift}`, (dayCount.get(`${c.day}|${c.shift}`) ?? 0) + 1)
+    personShift.set(`${c.personId}|${c.shift}`, (personShift.get(`${c.personId}|${c.shift}`) ?? 0) + 1)
+  }
+  const unavailable = new Set(state.prefs.filter((p: PrefCell) => p.unavailable)
+    .map((p: PrefCell) => `${p.personId}|${p.day}`))
+  const movable = (p: Person) => !p.pinned && !p.protected
+  const effOf = (p: Person) => effectiveQuotas(cfg.quotas, p)
+  const covDev = (day: number, shift: string, n: number) => {
+    const { min, max } = dailyRange(cfg, month, day, shift)
+    return Math.max(0, min - n) + Math.max(0, n - max)
+  }
+  interface Change { personId: string; day: number; from: string | null; to: string | null }
+  // Delta of (coverage deviation + quota deviation); null = hard rule breaks.
+  const deltaOf = (changes: Change[]): number | null => {
+    for (const ch of changes) {
+      const p = byId.get(ch.personId)
+      if (!p || !movable(p)) return null
+      if ((grid.get(`${ch.personId}|${ch.day}`) ?? null) !== ch.from) return null
+      if (ch.to && unavailable.has(`${ch.personId}|${ch.day}`) &&
+          !(p.custom?.exemptions ?? []).includes('R-28')) return null
+    }
+    const dayKeys = new Set<string>(), personKeys = new Set<string>()
+    for (const ch of changes) {
+      if (ch.from) { dayKeys.add(`${ch.day}|${ch.from}`); personKeys.add(`${ch.personId}|${ch.from}`) }
+      if (ch.to) { dayKeys.add(`${ch.day}|${ch.to}`); personKeys.add(`${ch.personId}|${ch.to}`) }
+    }
+    const quotaDev = (key: string, n: number) => {
+      const [pid, shift] = key.split('|')
+      const p = byId.get(pid)!
+      if ((p.custom?.exemptions ?? []).includes('R-22')) return 0
+      return Math.abs(n - (effOf(p)[shift] ?? 0))
+    }
+    let before = 0, after = 0
+    const dAfter = new Map<string, number>(), pAfter = new Map<string, number>()
+    for (const k of dayKeys) dAfter.set(k, dayCount.get(k) ?? 0)
+    for (const k of personKeys) pAfter.set(k, personShift.get(k) ?? 0)
+    for (const ch of changes) {
+      if (ch.from) {
+        dAfter.set(`${ch.day}|${ch.from}`, dAfter.get(`${ch.day}|${ch.from}`)! - 1)
+        pAfter.set(`${ch.personId}|${ch.from}`, pAfter.get(`${ch.personId}|${ch.from}`)! - 1)
+      }
+      if (ch.to) {
+        dAfter.set(`${ch.day}|${ch.to}`, dAfter.get(`${ch.day}|${ch.to}`)! + 1)
+        pAfter.set(`${ch.personId}|${ch.to}`, pAfter.get(`${ch.personId}|${ch.to}`)! + 1)
+      }
+    }
+    for (const k of dayKeys) {
+      const [day, shift] = k.split('|')
+      before += covDev(Number(day), shift, dayCount.get(k) ?? 0)
+      after += covDev(Number(day), shift, dAfter.get(k)!)
+    }
+    for (const k of personKeys) {
+      before += quotaDev(k, personShift.get(k) ?? 0)
+      after += quotaDev(k, pAfter.get(k)!)
+    }
+    // Hard rules on each affected person's new row.
+    for (const pid of new Set(changes.map((c) => c.personId))) {
+      const p = byId.get(pid)!
+      const row = new Map<number, string>()
+      for (let d = 1; d <= dim; d++) {
+        const s = grid.get(`${pid}|${d}`)
+        if (s) row.set(d, s)
+      }
+      for (const ch of changes) if (ch.personId === pid) {
+        if (ch.to) row.set(ch.day, ch.to); else row.delete(ch.day)
+      }
+      const entries = [...row].map(([day, shift]) => ({ day, shift }))
+      const bad = blocking(validatePreferences(entries,
+        { ...rulesCfgFor(rulesCfg, p), quotas: {} }))
+        .filter((v) => ['R-01', 'R-02', 'R-05'].includes(v.code))
+      if (bad.length) return null
+    }
+    return after - before
+  }
+  const candidates = new Map<string, Change[]>()
+  const addCand = (changes: Change[]) => {
+    const key = changes.map((c) => `${c.personId}|${c.day}|${c.from ?? ''}|${c.to ?? ''}`).join(';')
+    if (!candidates.has(key)) candidates.set(key, changes)
+  }
+  const deficit = (p: Person, shift: string) =>
+    (personShift.get(`${p.id}|${shift}`) ?? 0) < (effOf(p)[shift] ?? 0)
+  const excess = (p: Person, shift: string) =>
+    (personShift.get(`${p.id}|${shift}`) ?? 0) > (effOf(p)[shift] ?? 0)
+  for (const issue of issues) {
+    if (issue.type === 'coverage_under' && issue.day && issue.shiftId) {
+      const { day, shiftId } = issue
+      for (const p of people) {
+        if (!movable(p)) continue
+        const cur = grid.get(`${p.id}|${day}`) ?? null
+        if (!cur && deficit(p, shiftId)) addCand([{ personId: p.id, day, from: null, to: shiftId }])
+        if (cur && cur !== shiftId && (excess(p, cur) || deficit(p, shiftId)))
+          addCand([{ personId: p.id, day, from: cur, to: shiftId }])
+      }
+    }
+    if (issue.type === 'coverage_over' && issue.day && issue.shiftId) {
+      const { day, shiftId } = issue
+      for (const p of people) {
+        if (!movable(p) || grid.get(`${p.id}|${day}`) !== shiftId) continue
+        if (excess(p, shiftId)) addCand([{ personId: p.id, day, from: shiftId, to: null }])
+        for (const t of cfg.shiftTypes)
+          if (t !== shiftId && deficit(p, t))
+            addCand([{ personId: p.id, day, from: shiftId, to: t }])
+      }
+    }
+    if ((issue.type === 'quota_deficit' || issue.type === 'unassigned') && issue.personId) {
+      const p = byId.get(issue.personId)
+      if (!p || !movable(p)) continue
+      const shifts = issue.shiftId ? [issue.shiftId] : cfg.shiftTypes.filter((s) => deficit(p, s))
+      for (const shift of shifts) for (let day = 1; day <= dim; day++) {
+        const cur = grid.get(`${p.id}|${day}`) ?? null
+        const { max } = dailyRange(cfg, month, day, shift)
+        if (!cur && (dayCount.get(`${day}|${shift}`) ?? 0) < max)
+          addCand([{ personId: p.id, day, from: null, to: shift }])
+        if (cur && cur !== shift && excess(p, cur))
+          addCand([{ personId: p.id, day, from: cur, to: shift }])
+      }
+    }
+    if (issue.type === 'quota_excess' && issue.personId && issue.shiftId) {
+      const p = byId.get(issue.personId)
+      if (!p || !movable(p)) continue
+      for (let day = 1; day <= dim; day++) {
+        if (grid.get(`${p.id}|${day}`) !== issue.shiftId) continue
+        addCand([{ personId: p.id, day, from: issue.shiftId, to: null }])
+        for (const t of cfg.shiftTypes)
+          if (t !== issue.shiftId && deficit(p, t))
+            addCand([{ personId: p.id, day, from: issue.shiftId, to: t }])
+      }
+    }
+  }
+  // Same-day swaps between two people (quota fix on both sides).
+  const deficitPeople = people.filter((p) => movable(p) && cfg.shiftTypes.some((s) => deficit(p, s)))
+  const excessPeople = people.filter((p) => movable(p) && cfg.shiftTypes.some((s) => excess(p, s)))
+  let swapBudget = 4000
+  outer: for (const a of deficitPeople) for (const b of excessPeople) {
+    if (a.id === b.id) continue
+    for (const s of cfg.shiftTypes) {
+      if (!deficit(a, s) || !excess(b, s)) continue
+      for (let day = 1; day <= dim; day++) {
+        if (grid.get(`${b.id}|${day}`) !== s) continue
+        const curA = grid.get(`${a.id}|${day}`) ?? null
+        if (!curA || curA === s || !excess(a, curA)) continue
+        if (--swapBudget < 0) break outer
+        addCand([
+          { personId: a.id, day, from: curA, to: s },
+          { personId: b.id, day, from: s, to: curA },
+        ])
+      }
+    }
+  }
+  const out: Suggestion[] = []
+  for (const changes of candidates.values()) {
+    const delta = deltaOf(changes)
+    if (delta == null || delta >= 0) continue
+    const [c0, c1] = changes
+    const name = (id: string) => byId.get(id)?.fullName ?? id
+    const label = (s: string | null) => s ? shiftName(cfg, s) : 'راحة'
+    out.push({
+      id: 'sug-' + changes.map((c) => `${c.personId}-${c.day}-${c.from ?? 'OFF'}-${c.to ?? 'OFF'}`).join('--'),
+      description: c1
+        ? `بدّل يوم ${c0.day}: ${name(c0.personId)} ياخد ${label(c0.to)} بدل ${label(c0.from)}، و${name(c1.personId)} ياخد ${label(c1.to)} بدل ${label(c1.from)}.`
+        : c0.from == null
+          ? `ضيف ${label(c0.to)} لـ ${name(c0.personId)} يوم ${c0.day}.`
+          : c0.to == null
+            ? `شيل ${label(c0.from)} من ${name(c0.personId)} يوم ${c0.day}.`
+            : `غيّر يوم ${c0.day} عند ${name(c0.personId)} من ${label(c0.from)} لـ ${label(c0.to)}.`,
+      personId: c0.personId, day: c0.day, fromShift: c0.from, toShift: c0.to,
+      ...(c1 ? { otherPersonId: c1.personId, otherFromShift: c1.from, otherToShift: c1.to } : {}),
+      improvement: -delta,
+    })
+  }
+  return out.sort((x, y) => y.improvement - x.improvement || x.id.localeCompare(y.id)).slice(0, 20)
+}
+
+const csvEscape = (v: unknown) => {
+  const s = String(v ?? '')
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+/** Minimal RFC-4180 CSV parser (quotes, escaped quotes, CRLF, BOM). */
+function parseCsv(text: string): string[][] {
+  const src = text.replace(/^\uFEFF/, '')
+  const rows: string[][] = []
+  let row: string[] = [], cell = '', quoted = false
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    if (quoted) {
+      if (ch === '"' && src[i + 1] === '"') { cell += '"'; i++ }
+      else if (ch === '"') quoted = false
+      else cell += ch
+    } else if (ch === '"' && cell === '') quoted = true
+    else if (ch === ',') { row.push(cell); cell = '' }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++
+      row.push(cell); cell = ''
+      rows.push(row); row = []
+    } else cell += ch
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row) }
+  return rows
+}
+const prefCellLabel = (p?: PrefCell) => !p ? '' : p.unavailable ? 'OFF' : (p.shift ?? '')
+
+function preferencesCsv(state: any): string {
+  const { cfg } = buildCfgOf(state)
+  const dim = daysInMonthOf(state.project.month)
+  const subByPerson = new Map(state.submissions.map((s: any) => [s.person_id, s]))
+  const prefMap = new Map(state.prefs.map((p: PrefCell) => [`${p.personId}|${p.day}`, p]))
+  const codes = cfg.shifts.map((s) => `${s.code} = ${s.name}`).join('، ')
+  const lines = [
+    '# رغبات الطلاب — عدّل خلايا الأيام بس وبعدين ارفع الملف تاني (استيراد).',
+    `# أكواد الشيفتات: ${codes}. OFF = مش متاح، وخلية فاضية = مفيش رغبة.`,
+    '# ما تغيّرش student_code. أعمدة listed/excluded/pinned/custom_quotas للعرض بس — تعديلها من التطبيق.',
+    '# صفوف pinned=1 مقفولة: أي تغيير فيها هيرفض الاستيراد كله.',
+    '# الحصص المخصصة (custom_quotas) زي L=14 معناها الطالب ده حصته 14 لونج بدل الحصة العامة.',
+    ['student_code', 'student_name', 'listed', 'excluded', 'pinned', 'custom_quotas', 'submitted_at',
+      ...Array.from({ length: dim }, (_, i) => 'day_' + String(i + 1).padStart(2, '0'))].join(','),
+  ]
+  for (const p of state.people as Person[]) {
+    const sub = subByPerson.get(p.id)
+    lines.push([
+      p.code, p.fullName, p.listed === false ? 0 : 1, p.excluded ? 1 : 0, p.pinned ? 1 : 0,
+      customQuotasLabel(p.custom), sub?.submitted_at ?? '',
+      ...Array.from({ length: dim }, (_, i) => prefCellLabel(prefMap.get(`${p.id}|${i + 1}`))),
+    ].map(csvEscape).join(','))
+  }
+  return '\uFEFF' + lines.join('\r\n') + '\r\n'
 }
 
 async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
@@ -202,6 +635,7 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
 
   // ---- public share-link intake -----------------------------------------
   if (seg[1] === 'public' && seg[2]) return handlePublic(req, env, seg, body)
+  if (seg[1] === 'invite' && seg[2]) return handleInvite(req, env, seg, body)
 
   const account = await accountOf(env, req)
   if (!account) return err('unauthorized', 'سجّل دخول الأول.', 401)
@@ -375,6 +809,72 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       await audit(env, roomId, null, account.email, 'room.share.regenerate')
       return json({ shareToken: token })
     }
+    // ---- round 4: pin / custom rules / personal invite (owner+admin) ----
+    if (seg[3] === 'people' && seg[4] && ['pin', 'custom', 'invite'].includes(seg[5] ?? '')) {
+      if (!write) return err('forbidden', 'التثبيت والحصص المخصصة ولينكات الدعوة للمالك وأدمن الغرفة بس.', 403)
+      const p = await one(env, 'SELECT * FROM people WHERE id=? AND room_id=?', seg[4], roomId)
+      if (!p) return err('not_found', 'الشخص مش موجود.', 404)
+      if (seg[5] === 'pin' && method === 'POST') {
+        if (typeof body.pinned !== 'boolean') return err('invalid', 'ابعت pinned: true أو false.')
+        await run(env, 'UPDATE people SET pinned=? WHERE id=?', body.pinned ? 1 : 0, p.id)
+        await audit(env, roomId, null, account.email, body.pinned ? 'people.pin' : 'people.unpin', p.full_name)
+        return json({ ok: true, personId: p.id, pinned: body.pinned,
+          message: body.pinned
+            ? `${p.full_name} اتثبّت — شيفتاته مش هتتغيّر في البناء ولا التعديل اليدوي لحد ما تفك التثبيت.`
+            : `اتفك تثبيت ${p.full_name}.` })
+      }
+      if (seg[5] === 'custom' && method === 'PUT') {
+        const roomCfg = parseCfg(room.config_json)
+        const quotasIn = body.quotas ?? {}
+        if (typeof quotasIn !== 'object' || Array.isArray(quotasIn))
+          return err('invalid', 'quotas لازم تبقى كائن زي {"L":14}.')
+        const quotas: Record<string, number> = {}
+        for (const [k, v] of Object.entries(quotasIn)) {
+          const code = String(k).trim().toUpperCase()
+          if (!roomCfg.shiftTypes.includes(code))
+            return err('bad_shift', `الشيفت «${k}» مش موجود في الغرفة دي (${roomCfg.shiftTypes.join('/')}).`, 422)
+          if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 31)
+            return err('bad_quota', `حصة ${code} لازم عدد صحيح من 0 لـ 31.`, 422)
+          quotas[code] = v as number
+        }
+        const exemptionsIn = body.exemptions ?? []
+        if (!Array.isArray(exemptionsIn) || exemptionsIn.some((x: unknown) => typeof x !== 'string'))
+          return err('invalid', 'exemptions لازم تبقى مصفوفة أكواد قواعد زي ["R-05"].')
+        const exemptions = [...new Set(exemptionsIn.map((x: string) => x.trim().toUpperCase()).filter(Boolean))]
+        for (const code of exemptions)
+          if (!/^R-\d{1,3}$/.test(code))
+            return err('bad_exemption', `كود القاعدة «${code}» مش بصيغة R-xx.`, 422)
+        const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : ''
+        const custom = (Object.keys(quotas).length || exemptions.length || reason)
+          ? { quotas, exemptions, ...(reason ? { reason } : {}) } : null
+        await run(env, 'UPDATE people SET custom_json=? WHERE id=?',
+          custom ? JSON.stringify(custom) : null, p.id)
+        await audit(env, roomId, null, account.email, 'people.custom', p.full_name, custom)
+        return json({ ok: true, personId: p.id, custom,
+          message: custom ? `اتحفظت القواعد المخصصة لـ ${p.full_name}.` : `اتشالت القواعد المخصصة من ${p.full_name} ورجع لحصص الغرفة.` })
+      }
+      if (seg[5] === 'invite' && method === 'POST') {
+        const token = rand(28).toLowerCase()
+        await run(env, 'UPDATE people SET invite_token=? WHERE id=?', token, p.id)
+        await audit(env, roomId, null, account.email, 'people.invite.create', p.full_name)
+        return json({ ok: true, personId: p.id, token, path: `/invite/${token}`,
+          message: `لينك دعوة شخصي لـ ${p.full_name} — ابعتهوله هو بس، وإعادة إنشاء اللينك بتلغي القديم.` })
+      }
+      if (seg[5] === 'invite' && method === 'DELETE') {
+        await run(env, 'UPDATE people SET invite_token=NULL WHERE id=?', p.id)
+        await audit(env, roomId, null, account.email, 'people.invite.revoke', p.full_name)
+        return json({ ok: true, personId: p.id, hasInvite: false })
+      }
+      return err('not_found', 'مش موجود.', 404)
+    }
+    // ---- round 4: room-scoped project endpoints (contract paths) ----
+    if (seg[3] === 'projects' && seg[4]) {
+      const state = await projectState(env, seg[4])
+      if (!state || state.room.id !== roomId) return err('not_found', 'المشروع مش موجود في الغرفة دي.', 404)
+      const res = await handleRound4Project(req, env, state, role, account, seg.slice(5), body)
+      if (res) return res
+      return err('not_found', 'مش موجود.', 404)
+    }
     if (seg[3] === 'people' && seg[4] && seg[5] === 'review' && method === 'POST') {
       if (!write) return err('forbidden', 'مالكش صلاحية.', 403)
       const p = await one(env, 'SELECT * FROM people WHERE id=? AND room_id=?', seg[4], roomId)
@@ -490,9 +990,10 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
         id, name, account.id, rand(10).toLowerCase(), 'open', room.config_json, 'open', now())
       const srcPeople = await all(env, 'SELECT * FROM people WHERE room_id=? ORDER BY code', roomId)
       for (const sp of srcPeople)
-        await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,protected,mirror_tolerance,excluded,listed,review_status,source,created_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, uid(), id, sp.code, sp.full_name, sp.phone, sp.protected,
-          sp.mirror_tolerance, sp.excluded, sp.listed ?? 1, sp.review_status ?? 'listed', sp.source ?? 'owner', now())
+        await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,protected,mirror_tolerance,excluded,listed,review_status,source,pinned,custom_json,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, uid(), id, sp.code, sp.full_name, sp.phone, sp.protected,
+          sp.mirror_tolerance, sp.excluded, sp.listed ?? 1, sp.review_status ?? 'listed', sp.source ?? 'owner',
+          sp.pinned ?? 0, sp.custom_json ?? null, now())
       await audit(env, id, null, account.email, 'room.duplicate', room.name, { people: srcPeople.length })
       return json({ id, people: srcPeople.length })
     }
@@ -571,12 +1072,214 @@ async function insertPeople(env: Env, roomId: string, names: Array<{ name: strin
   return added
 }
 
+// Round 4 project endpoints, shared by /api/rooms/:roomId/projects/:projectId/*
+// (contract) and /api/projects/:projectId/* (existing alias style).
+// sub = path segments after the project id.
+async function handleRound4Project(req: Request, env: Env, state: any, role: string,
+  account: any, sub: string[], body: any): Promise<Response | null> {
+  const method = req.method
+  const write = role === 'owner' || role === 'admin'
+  const { cfg, rulesCfg } = buildCfgOf(state)
+  const dim = daysInMonthOf(state.project.month)
+
+  if (sub[0] === 'integrity' && sub.length === 1 && method === 'GET')
+    return json(computeIntegrity(state))
+
+  if (sub[0] === 'integrity' && sub[1] === 'apply' && method === 'POST') {
+    if (!write) return err('forbidden', 'مالكش صلاحية تعديل.', 403)
+    if (!state.assignments.length)
+      return err('no_assignments', 'لسه مفيش روستر مبني عشان نطبّق عليه اقتراح. ابني الروستر الأول.', 409)
+    const wanted = body.suggestion ?? body
+    const current = computeIntegrity(state)
+    const sug = current.suggestions.find((x) =>
+      (wanted?.id && x.id === wanted.id) ||
+      (x.personId === wanted?.personId && x.day === Number(wanted?.day) &&
+       x.fromShift === (wanted?.fromShift ?? null) && x.toShift === (wanted?.toShift ?? null) &&
+       (x.otherPersonId ?? null) === (wanted?.otherPersonId ?? null)))
+    if (!sug)
+      return err('stale_suggestion', 'الاقتراح ده ما بقاش صالح (الروستر اتغيّر أو الشخص مثبّت). حدّث فحص السلامة واختار اقتراح جديد.', 409,
+        { integrity: current })
+    const changes = [
+      { personId: sug.personId, day: sug.day, to: sug.toShift },
+      ...(sug.otherPersonId
+        ? [{ personId: sug.otherPersonId, day: sug.day, to: sug.otherToShift ?? null }] : []),
+    ]
+    const version = state.project.roster_version + 1
+    for (const ch of changes) {
+      await run(env, 'DELETE FROM assignments WHERE project_id=? AND person_id=? AND day=?',
+        state.project.id, ch.personId, ch.day)
+      if (ch.to)
+        await run(env, `INSERT INTO assignments (project_id,person_id,day,shift,department,source,version)
+          VALUES (?,?,?,?,NULL,'manual',?)`, state.project.id, ch.personId, ch.day, ch.to, version)
+    }
+    await run(env, 'UPDATE projects SET roster_version=? WHERE id=?', version, state.project.id)
+    await audit(env, state.room.id, state.project.id, account.email, 'integrity.apply', sug.id, sug)
+    const fresh = await projectState(env, state.project.id)
+    return json({ ok: true, version, applied: sug, integrity: computeIntegrity(fresh) })
+  }
+
+  if (sub[0] === 'preferences.csv' && method === 'GET') {
+    if (!write) return err('forbidden', 'تصدير الرغبات للأدمن والمالك بس.', 403)
+    await audit(env, state.room.id, state.project.id, account.email, 'preferences.export_csv')
+    return new Response(preferencesCsv(state), { headers: {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="preferences-${state.project.month}.csv"` } })
+  }
+
+  if (sub[0] === 'preferences' && sub[1] === 'import' && method === 'POST') {
+    if (!write) return err('forbidden', 'مالكش صلاحية تعديل.', 403)
+    const csv = String(body.csv ?? '')
+    if (!csv.trim()) return err('empty_csv', 'الملف فاضي.')
+    const dryRun = !!body.dryRun
+    const rows = parseCsv(csv)
+    const errors: Array<{ row: number; code: string; message: string }> = []
+    const diff: Array<{ code: string; name: string; changes: Array<{ day: number; from: string; to: string }> }> = []
+    const planned: Array<{ person: Person; entries: DayEntry[] }> = []
+    let headerIdx = -1
+    let header: string[] = []
+    for (let i = 0; i < rows.length; i++) {
+      const first = (rows[i][0] ?? '').trim()
+      if (!first || first.startsWith('#')) continue
+      header = rows[i].map((h) => h.trim())
+      headerIdx = i
+      break
+    }
+    if (headerIdx < 0) return err('bad_csv', 'ما لقيناش سطر العناوين في الملف.')
+    const col = (name: string) => header.indexOf(name)
+    const codeCol = col('student_code'), nameCol = col('student_name'), customCol = col('custom_quotas')
+    if (codeCol < 0 && nameCol < 0)
+      return err('bad_csv', 'الملف لازم فيه عمود student_code (أو student_name).')
+    const dayCols = new Map<number, number>()
+    header.forEach((h, i) => {
+      const m = h.match(/^day_(\d{1,2})$/i)
+      if (m) dayCols.set(Number(m[1]), i)
+    })
+    if (!dayCols.size) return err('bad_csv', 'الملف مفيهوش أعمدة أيام (day_01 ...).')
+    for (const d of dayCols.keys())
+      if (d < 1 || d > dim)
+        errors.push({ row: headerIdx + 1, code: '', message: `عمود day_${String(d).padStart(2, '0')} بره أيام الشهر (${dim} يوم).` })
+    const byCode = new Map((state.people as Person[]).map((p) => [p.code, p]))
+    const prefMap = new Map(state.prefs.map((p: PrefCell) => [`${p.personId}|${p.day}`, p]))
+    const seenPeople = new Set<string>()
+    for (let i = headerIdx + 1; i < rows.length; i++) {
+      const row = rows[i]
+      const first = (row[0] ?? '').trim()
+      if (row.every((c) => !c.trim()) || first.startsWith('#')) continue
+      const rowNo = i + 1 // 1-based line number in the uploaded file
+      const code = codeCol >= 0 ? (row[codeCol] ?? '').trim() : ''
+      const name = nameCol >= 0 ? (row[nameCol] ?? '').trim() : ''
+      let person = code ? byCode.get(code) : undefined
+      if (!person && name) {
+        const matches = (state.people as Person[])
+          .filter((p) => normalizeName(p.fullName) === normalizeName(name))
+        if (matches.length === 1) person = matches[0]
+        else if (matches.length > 1) {
+          errors.push({ row: rowNo, code, message: `الاسم «${name}» متكرر عند أكتر من طالب — استخدم student_code.` })
+          continue
+        }
+      }
+      if (!person) {
+        errors.push({ row: rowNo, code, message: `كود الطالب «${code || name}» مش موجود في الغرفة دي.` })
+        continue
+      }
+      if (seenPeople.has(person.id)) {
+        errors.push({ row: rowNo, code: person.code, message: `${person.fullName} متكرر في الملف أكتر من مرة.` })
+        continue
+      }
+      seenPeople.add(person.id)
+      if (customCol >= 0) {
+        const cell = (row[customCol] ?? '').trim().replace(/\s+/g, '')
+        const currentLabel = customQuotasLabel(person.custom).replace(/\s+/g, '')
+        const norm = (s: string) => s.split(';').filter(Boolean).sort().join(';').toUpperCase()
+        if (norm(cell) !== norm(currentLabel)) {
+          errors.push({ row: rowNo, code: person.code,
+            message: `custom_quotas عند ${person.fullName} اتغيّرت في الملف — الحصص المخصصة بتتعدّل من التطبيق بس، رجّعها «${currentLabel || 'فاضية'}».` })
+          continue
+        }
+      }
+      const entries: DayEntry[] = []
+      const changes: Array<{ day: number; from: string; to: string }> = []
+      let rowBad = false
+      for (const [day, ci] of [...dayCols].sort((a, b) => a[0] - b[0])) {
+        if (day < 1 || day > dim) continue
+        const raw = (row[ci] ?? '').trim().toUpperCase()
+        const from = prefCellLabel(prefMap.get(`${person.id}|${day}`))
+        if (raw !== from) changes.push({ day, from, to: raw })
+        if (!raw) continue
+        if (raw === 'OFF') entries.push({ day, unavailable: true })
+        else if (cfg.shiftTypes.includes(raw)) entries.push({ day, shift: raw })
+        else {
+          rowBad = true
+          errors.push({ row: rowNo, code: person.code,
+            message: `يوم ${day} عند ${person.fullName}: القيمة «${raw}» مش كود شيفت معروف (${cfg.shiftTypes.join('/')}) ولا OFF.` })
+        }
+      }
+      if (rowBad) continue
+      if (person.pinned && changes.length) {
+        errors.push({ row: rowNo, code: person.code,
+          message: `${person.fullName} مثبّت (pinned) ورغبته اتغيّرت في الملف — فك التثبيت من التطبيق الأول لو التغيير مقصود.` })
+        continue
+      }
+      if (person.excluded && changes.length) {
+        errors.push({ row: rowNo, code: person.code,
+          message: `${person.fullName} مستبعد من الغرفة — رغبته ما تتعدّلش من CSV، رجّعه من التطبيق الأول.` })
+        continue
+      }
+      if (changes.length) diff.push({ code: person.code, name: person.fullName, changes })
+      if (!changes.length) continue // unchanged row: never re-validated against today's config/custom
+      if (!entries.length) {
+        // Blank row: fine when the student never submitted (export includes
+        // them); clearing an existing submission via CSV is refused (R-14).
+        const had = state.prefs.some((p: PrefCell) => p.personId === person!.id)
+        if (had && changes.length)
+          errors.push({ row: rowNo, code: person.code,
+            message: `${person.fullName}: الصف فاضي كله وده هيمسح رغبته المسجلة — المسح مش بيتم من CSV.` })
+        continue
+      }
+      const violations = blocking(validatePreferences(entries, rulesCfgFor(rulesCfg, person)))
+      for (const v of violations)
+        errors.push({ row: rowNo, code: person.code, message: `${person.fullName}: ${v.message}` })
+      if (!violations.length && changes.length) planned.push({ person, entries })
+    }
+    const ok = errors.length === 0
+    if (!ok || dryRun)
+      return json({ ok, errors, diff, applied: false, dryRun })
+    const createdEditCodes: Array<{ code: string; name: string; editCode: string }> = []
+    for (const { person, entries } of planned) {
+      await savePrefs(env, state, person.id, entries)
+      const sub = state.submissions.find((s: any) => s.person_id === person.id)
+      if (sub) {
+        // submitted_at (R-18 rank) and edit code are preserved.
+        await run(env, 'UPDATE submissions SET updated_at=? WHERE id=?', now(), sub.id)
+      } else {
+        const editCode = `K-${person.code.replace(/\D/g, '')}-${rand(4)}`
+        await run(env, `INSERT INTO submissions (id,room_id,project_id,person_id,edit_code_hash,edit_code,submitted_at,updated_at)
+          VALUES (?,?,?,?,?,?,?,?)`,
+          uid(), state.room.id, state.project.id, person.id, await sha256(editCode), editCode, now(), now())
+        createdEditCodes.push({ code: person.code, name: person.fullName, editCode })
+      }
+    }
+    await audit(env, state.room.id, state.project.id, account.email, 'preferences.import_csv', '',
+      { changedPeople: planned.length, created: createdEditCodes.length })
+    return json({ ok: true, errors: [], diff, applied: true, dryRun: false, createdEditCodes })
+  }
+  return null
+}
+
 async function handleProject(req: Request, env: Env, seg: string[], body: any, account: any): Promise<Response> {
   const method = req.method
   if (seg[1] === 'approvals' && seg[2] && seg[3] === 'decide' && method === 'POST') {
     if (account.role !== 'owner') return err('forbidden', 'الموافقات للمالك بس.', 403)
     const ap = await one(env, 'SELECT * FROM approvals WHERE id=?', seg[2])
     if (!ap || ap.status !== 'pending') return err('not_found', 'الطلب مش موجود أو اتحسم.', 404)
+    if (body.approve && ap.kind === 'publish' && ap.project_id && !body.force) {
+      const st = await projectState(env, ap.project_id)
+      const integrity = st ? computeIntegrity(st) : null
+      if (integrity?.status === 'blocking')
+        return err('integrity_blocking',
+          `فيه ${integrity.counts.blocking} مشكلة مانعة في الروستر. راجع فحص السلامة، أو وافق بالقوة (force) مع تسجيلها في السجل.`,
+          409, { integrity, issues: integrity.issues.filter((i) => i.severity === 'blocking') })
+    }
     if (body.approve) {
       if (ap.kind === 'rule_change')
         await run(env, 'UPDATE rooms SET config_json=? WHERE id=?', JSON.stringify(normalizeConfig(JSON.parse(ap.payload_json))), ap.room_id)
@@ -604,9 +1307,11 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     const validationPeople = state.people.filter((p: Person) =>
       !isPendingUnlisted(p) || assignedIds.has(p.id))
     const violations = validateAssignments(validationPeople, state.assignments as any, state.prefs, rulesCfg,
-      { firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null })
-    const includedCount = state.people.filter((p: Person) => !p.excluded && !isPendingUnlisted(p)).length
-    const feas = feasibility(includedCount, cfg, state.project.month)
+      { firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null,
+        pinnedAssignments: Object.fromEntries(state.people.filter((p: Person) => p.pinned)
+          .map((p: Person) => [p.id, state.assignments.filter((a: AssignCell) => a.personId === p.id)])) })
+    const includedPeople = state.people.filter((p: Person) => !p.excluded && !isPendingUnlisted(p))
+    const feas = feasibility(includedPeople.length, cfg, state.project.month, includedPeople)
     return json({
       project: { id: state.project.id, name: state.project.name, month: state.project.month, status: state.project.status,
         version: state.project.roster_version, intakeClosesAt: state.project.intake_closes_at,
@@ -618,13 +1323,30 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
       unlistedPending: state.people.filter((p: Person) => isPendingUnlisted(p))
         .map((p: Person) => ({ id: p.id, name: p.fullName, phone: p.phone ?? null,
           submitted: submittedIds.has(p.id) })),
-      fulfilment: fulfilment(state.people, state.prefs, state.assignments, submittedIds, cfg.bands),
+      fulfilment: fulfilment(state.people, state.prefs, state.assignments, submittedIds, cfg.bands, cfg.quotas),
       ranks: Object.fromEntries(priorityRanks(state.prefs, submittedAt, cfg, state.project.month)),
     })
+  }
+  if (action === 'integrity' || action === 'preferences.csv' ||
+      (action === 'preferences' && seg[4] === 'import')) {
+    const res = await handleRound4Project(req, env, state, role, account, seg.slice(3), body)
+    if (res) return res
   }
   if (!write) return err('forbidden', 'مالكش صلاحية تعديل في الغرفة دي.', 403)
 
   if (action === 'status' && method === 'POST') {
+    if (body.status === 'published') {
+      // Integrity gate: blocking issues stop publish; only the owner may
+      // force past them, and the forced publish is audited with the issues.
+      const integrity = computeIntegrity(state)
+      if (integrity.status === 'blocking' && !(body.force && role === 'owner'))
+        return err('integrity_blocking',
+          `فيه ${integrity.counts.blocking} مشكلة مانعة في الروستر (تغطية/حصص/قواعد). راجع فحص السلامة وصلّحها، أو المالك ينشر بالقوة مع تسجيل السبب في السجل.`,
+          409, { integrity, issues: integrity.issues.filter((i) => i.severity === 'blocking') })
+      if (integrity.status === 'blocking' && body.force)
+        await audit(env, state.room.id, state.project.id, account.email, 'project.publish.force', '',
+          { blocking: integrity.counts.blocking, issues: integrity.issues.filter((i) => i.severity === 'blocking').slice(0, 50) })
+    }
     if (body.status === 'published' && role === 'admin') {
       const id = uid()
       await run(env, 'INSERT INTO approvals (id,room_id,project_id,kind,payload_json,requested_by,status,created_at) VALUES (?,?,?,?,?,?,?,?)',
@@ -637,21 +1359,22 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
       await run(env, 'UPDATE projects SET first_day_lock_json=? WHERE id=?',
         body.firstDayLock ? JSON.stringify(body.firstDayLock) : null, state.project.id)
     await audit(env, state.room.id, state.project.id, account.email, 'project.status', body.status)
-    return json({ ok: true })
+    return json({ ok: true, ...(body.status === 'published' ? { integrity: computeIntegrity(state) } : {}) })
   }
   if (action === 'build' && method === 'POST') {
     const includeUnlisted = !!body.includeUnlisted
     const buildPeople = state.people.filter((p: Person) =>
       !p.excluded && (includeUnlisted || !isPendingUnlisted(p)))
     const active = buildPeople
-    const feas = feasibility(active.length, cfg, state.project.month)
+    const feas = feasibility(active.length, cfg, state.project.month, active)
     if (!feas.ok && !body.force) return err('infeasible', feas.lines.join('\n'), 422, { feasibility: feas })
     if (state.project.status === 'intake_open' && !body.confirmOpen)
       return err('intake_open', `التسجيل لسه مفتوح، وسجّل ${submittedIds.size} من ${active.length}. تبني على اللي موجود ولا تستنى؟`, 409,
         { submitted: submittedIds.size, total: active.length })
     const result = buildRoster({
       people: buildPeople, prefs: state.prefs, submittedIds, submittedAt, cfg,
-      month: state.project.month,
+      month: state.project.month, previousAssignments: state.assignments,
+      force: !!body.force,
       firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null,
     })
     if (!result.assignments.length) return err('build_failed', result.feasibility.lines.join('\n'), 422, { feasibility: result.feasibility })
@@ -669,6 +1392,10 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     const assignments: AssignCell[] = (body.assignments ?? []).map((a: any) => ({
       personId: a.personId, day: Number(a.day), shift: a.shift, department: a.department ?? null, source: 'manual',
     }))
+    const pinnedHit = pinnedChanged(state.people, state.assignments, assignments)
+    if (pinnedHit.length)
+      return err('pinned', `${pinnedHit.map((p) => p.fullName).join('، ')} مثبّت (pinned) وشيفتاته ما تتغيّرش يدويًا. فك التثبيت الأول لو التغيير مقصود.`,
+        409, { pinned: pinnedHit.map((p) => ({ id: p.id, name: p.fullName })) })
     const violations = validateAssignments(state.people, assignments as any, state.prefs, rulesCfg,
       { firstDayLock: body.confirmFirstDay ? null : (state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null) })
     const hard = violations.filter((v) => ['R-23', 'R-25', 'R-26', 'R-27', 'R-28', 'R-31'].includes(v.code))
@@ -717,6 +1444,10 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
       return err('import_violations', `${violations.length} مخالفة في الملف. مفيش حاجة اتحفظت. عدّلهم في الملف أو في الشاشة، أو وافق على استثناء مكتوب السبب.`,
         422, { violations, diff: result.diff })
     if (!result.assignments.length) return err('import_empty', 'الملف ما طلّعش روستر.', 422, { violations })
+    const pinnedHitImport = pinnedChanged(state.people, state.assignments, result.assignments)
+    if (pinnedHitImport.length)
+      return err('pinned', `الملف بيغيّر شيفتات ${pinnedHitImport.map((p) => p.fullName).join('، ')} وهو مثبّت (pinned). مفيش حاجة اتحفظت.`,
+        409, { pinned: pinnedHitImport.map((p) => ({ id: p.id, name: p.fullName })), diff: result.diff })
     const version = state.project.roster_version + 1
     await saveAssignments(env, state, assignDepartments(result.assignments, cfg), version)
     if (violations.length)
@@ -743,7 +1474,7 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     const person = state.people.find((p: Person) => p.id === body.personId)
     if (!person) return err('not_found', 'الشخص مش موجود.', 404)
     const entries: DayEntry[] = body.entries ?? []
-    const violations = validatePreferences(entries, rulesCfg)
+    const violations = validatePreferences(entries, rulesCfgFor(rulesCfg, person))
     if (blocking(violations).length) return err('rule_block', blocking(violations)[0].message, 422, { violations })
     await savePrefs(env, state, person.id, entries)
     if (!submittedIds.has(person.id))
@@ -764,11 +1495,84 @@ async function savePrefs(env: Env, state: any, personId: string, entries: DayEnt
   else for (const s of stmts) await s.run()
 }
 
+// ---- Round 4: personal invite link (single student, no name search) -------
+// The token identifies exactly one person in one room. It works even after
+// intake closes (owner-issued catch-up link); revoking/regenerating kills it.
+async function handleInvite(req: Request, env: Env, seg: string[], body: any): Promise<Response> {
+  const token = seg[2]
+  const ip = req.headers.get('cf-connecting-ip') ?? 'unknown'
+  const action = seg[3] ?? 'info'
+  if (rateLimited(`${ip}|invite|${token}|${action}`, action === 'submit' ? 40 : 120))
+    return err('rate_limited', 'طلبات كتير بسرعة. استنى دقيقة وجرّب تاني — اختياراتك محفوظة.', 429)
+  const row = await one(env, 'SELECT * FROM people WHERE invite_token=?', token)
+  if (!row) return err('not_found', 'لينك الدعوة ده مش شغال (اتلغى أو اتبدّل). كلّم الأدمن يبعتلك لينك جديد.', 404)
+  const room = await one(env, 'SELECT * FROM rooms WHERE id=?', row.room_id)
+  if (!room || room.status === 'archived') return err('not_found', 'الغرفة دي مش متاحة. كلّم الأدمن.', 404)
+  const person = personOut(row)
+  if (person.excluded)
+    return err('excluded', 'اسمك مستبعد من الغرفة دي (غالبًا نقلت أو سبت المكان). لو ده غلط، كلّم أدمن الغرفة.', 403)
+  // Current open month if any, otherwise the latest project.
+  const project = await one(env,
+    "SELECT * FROM projects WHERE room_id=? AND status='intake_open' ORDER BY month DESC LIMIT 1", room.id)
+    ?? await one(env, 'SELECT * FROM projects WHERE room_id=? ORDER BY month DESC LIMIT 1', room.id)
+  const cfg = project ? parseCfg(project.config_snapshot_json) : parseCfg(room.config_json)
+  const state = project ? await projectState(env, project.id) : null
+  const sub = state?.submissions.find((s: any) => s.person_id === person.id) ?? null
+  const entries = state ? state.prefs.filter((p: PrefCell) => p.personId === person.id)
+    .map((p: PrefCell) => ({ day: p.day, shift: p.shift ?? undefined, unavailable: !!p.unavailable })) : []
+
+  if (!seg[3] && req.method === 'GET') {
+    return json({
+      roomName: room.name,
+      project: project ? { id: project.id, month: project.month, status: project.status,
+        monthLabel: `${monthLabelOf(project.month)} ${project.month.slice(0, 4)}`,
+        intakeClosesAt: project.intake_closes_at } : null,
+      person: { id: person.id, code: person.code, name: person.fullName,
+        pinned: !!person.pinned, unlisted: isPendingUnlisted(person) },
+      config: publicCfgFor(cfg, person),
+      custom: person.custom ?? null,
+      daysInMonth: project ? daysInMonthOf(project.month) : 31,
+      entries: sub ? entries : null,
+      submission: sub ? { entries, submittedAt: sub.submitted_at, updatedAt: sub.updated_at } : null,
+    })
+  }
+  if (seg[3] === 'submit' && req.method === 'POST') {
+    if (!project || !state) return err('no_project', 'لسه مفيش شهر مفتوح في الغرفة دي. كلّم الأدمن.', 409)
+    const submitted: DayEntry[] = (body.entries ?? []).map((e: any) => ({
+      day: Number(e.day), shift: e.shift, unavailable: !!e.unavailable }))
+    const { rulesCfg } = buildCfgOf(state)
+    const violations = validatePreferences(submitted, rulesCfgFor(rulesCfg, person))
+    if (blocking(violations).length)
+      return err('rule_block', blocking(violations)[0].message, 422, { violations })
+    let editCode: string | null = sub?.edit_code ?? null
+    if (!sub) {
+      editCode = `K-${person.code.replace(/\D/g, '')}-${rand(4)}`
+      await run(env, `INSERT INTO submissions (id,room_id,project_id,person_id,edit_code_hash,edit_code,submitted_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?)`,
+        uid(), room.id, project.id, person.id, await sha256(editCode), editCode, now(), now())
+    } else if (!editCode) {
+      editCode = `K-${person.code.replace(/\D/g, '')}-${rand(4)}`
+      await run(env, 'UPDATE submissions SET edit_code=?, edit_code_hash=?, updated_at=? WHERE id=?',
+        editCode, await sha256(editCode), now(), sub.id)
+    } else {
+      await run(env, 'UPDATE submissions SET updated_at=? WHERE id=?', now(), sub.id)
+    }
+    await savePrefs(env, state, person.id, submitted)
+    await audit(env, room.id, project.id, person.fullName, sub ? 'invite.submission.edit' : 'invite.submission.create')
+    return json({ ok: true, editCode,
+      warnings: violations.filter((v) => v.severity === 'warn'),
+      message: sub
+        ? 'رغبتك اتعدّلت ووصلت ✓ ترتيبك الأصلي في الأولوية زي ما هو.'
+        : 'اتسجلت ✓ ده كود التعديل بتاعك — احتفظ بيه لو عايز تعدّل رغبتك من اللينك العام.' })
+  }
+  return err('not_found', 'مش موجود.', 404)
+}
+
 async function handlePublic(req: Request, env: Env, seg: string[], body: any): Promise<Response> {
   const token = seg[2]
   const ip = req.headers.get('cf-connecting-ip') ?? 'unknown'
   const action0 = seg[3] ?? 'info'
-  const limits: Record<string, number> = { autocomplete: 90, identify: 90, submit: 40, 'add-me': 12, info: 240 }
+  const limits: Record<string, number> = { autocomplete: 300, identify: 300, submit: 150, 'add-me': 30, info: 600 } // generous: whole group may share one NAT IP (lecture-hall Wi-Fi)
   if (rateLimited(`${ip}|${token}|${action0}`, limits[action0] ?? 90))
     return err('rate_limited', 'طلبات كتير بسرعة. استنى دقيقة وجرّب تاني — اختياراتك محفوظة.', 429)
   const room = await one(env, 'SELECT * FROM rooms WHERE share_token=?', token)
@@ -864,16 +1668,23 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     if (r.candidates) return json({ candidates: r.candidates })
     if (r.similar) return json({ similar: r.similar,
       message: 'فيه اسم قريب من اللي كتبته في القائمة. قصدك حد من دول؟ لو لأ، كمّل وسجّل عادي.' })
-    if (r.needsCode) return json({ needsCode: true, person: { id: r.person.id, name: r.person.fullName },
+    if (r.needsCode) return json({ needsCode: true,
+      person: { id: r.person.id, code: r.person.code, name: r.person.fullName,
+        pinned: !!r.person.pinned, custom: r.person.custom ?? null },
+      custom: r.person.custom ?? null, cfg: publicCfgFor(cfg, r.person),
+      effectiveQuotas: effectiveQuotas(cfg.quotas, r.person),
       message: 'إنت مسجّل قبل كده. اكتب كود التعديل اللي طلعلك بعد التسجيل عشان تشوف رغبتك وتعدّلها. نسيته؟ كلّم أدمن الغرفة يجيبهولك.' })
     const counts: Record<string, number> = {}
     for (const p of state.prefs) if (p.shift && !p.unavailable) counts[`${p.day}|${p.shift}`] = (counts[`${p.day}|${p.shift}`] ?? 0) + 1
     const published = project.status === 'published'
     const mine = state.assignments.filter((a: AssignCell) => a.personId === r.person.id)
     const myPrefs = state.prefs.filter((p: PrefCell) => p.personId === r.person.id)
-    const ful = fulfilment([r.person], state.prefs, state.assignments, new Set(submittedAt.keys()), cfg.bands)[0]
+    const ful = fulfilment([r.person], state.prefs, state.assignments, new Set(submittedAt.keys()), cfg.bands, cfg.quotas)[0]
     return json({
-      person: { id: r.person.id, name: r.person.fullName, unlisted: isPendingUnlisted(r.person) },
+      person: { id: r.person.id, code: r.person.code, name: r.person.fullName,
+        unlisted: isPendingUnlisted(r.person), pinned: !!r.person.pinned, custom: r.person.custom ?? null },
+      custom: r.person.custom ?? null, cfg: publicCfgFor(cfg, r.person),
+      effectiveQuotas: effectiveQuotas(cfg.quotas, r.person),
       entries: myPrefs.map((p: PrefCell) => ({ day: p.day, shift: p.shift ?? undefined, unavailable: !!p.unavailable })),
       submitted: !!r.sub, counts, closed, published,
       myDays: published ? mine : [], fulfilment: published ? ful : null,
@@ -896,7 +1707,7 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const entries: DayEntry[] = (body.entries ?? []).map((e: any) => ({
       day: Number(e.day), shift: e.shift, unavailable: !!e.unavailable }))
     const { rulesCfg } = buildCfgOf(state)
-    const violations = validatePreferences(entries, rulesCfg)
+    const violations = validatePreferences(entries, rulesCfgFor(rulesCfg, person))
     // R-16 mirror warning
     if (person.mirrorOf) {
       const mirrorPrefs = state.prefs.filter((p: PrefCell) => p.personId === person.mirrorOf && p.shift)

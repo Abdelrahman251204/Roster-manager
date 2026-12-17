@@ -424,3 +424,49 @@ details.help li{line-height:1.95}
 .demo-flow i{color:var(--muted);font-style:normal}
 @media(max-width:420px){.demo-grid{gap:4px}.demo-cell{min-height:66px;border-radius:11px}
   .demo-cell .chip{font-size:9.5px;padding:2px 3px}}
+
+/* round 4: pin / custom rules / invite / CSV diff / integrity */
+.badge.pin{background:color-mix(in srgb,#7c3aed 14%,var(--card));color:#7c3aed;border:1px solid color-mix(in srgb,#7c3aed 45%,transparent)}
+[data-theme="dark"] .badge.pin{color:#c4b5fd}
+.badge.custom{background:color-mix(in srgb,#2563eb 12%,var(--card));color:#2563eb;border:1px solid color-mix(in srgb,#2563eb 40%,transparent)}
+[data-theme="dark"] .badge.custom{color:#93c5fd}
+.custom-summary{display:flex;align-items:center;gap:6px;margin-top:2px}
+.invite-panel{width:100%;border:1.5px dashed var(--accent);background:var(--accent-soft);
+  border-radius:16px;padding:14px;margin-top:10px;display:flex;flex-direction:column;gap:10px}
+.modal-card.wide{width:min(720px,96vw)}
+.rule-grid{display:grid;grid-template-columns:1fr;gap:2px 18px}
+@media(min-width:700px){.rule-grid{grid-template-columns:1fr 1fr}}
+.diff-block{border:1px solid var(--line);border-radius:16px;padding:12px 14px;margin:10px 0;background:var(--card2)}
+.diff-chip{display:inline-flex;align-items:center;background:var(--card);border:1px solid var(--line-strong);
+  border-radius:999px;padding:6px 12px;font-size:13.5px;font-weight:700;line-height:1.7}
+.integrity-panel{border:1.5px solid var(--line);border-radius:18px;padding:16px;margin:14px 0;background:var(--card2)}
+.integrity-panel.ok{border-color:color-mix(in srgb,var(--ok) 55%,transparent)}
+.integrity-panel.warn{border-color:color-mix(in srgb,var(--warn) 60%,transparent)}
+.integrity-panel.bad{border-color:color-mix(in srgb,var(--bad) 65%,transparent)}
+.integrity-status{display:flex;align-items:center;gap:12px;border-radius:16px;padding:14px 16px;
+  font-size:17px;line-height:1.6}
+.integrity-status.ok{background:var(--accent-soft);color:var(--ok)}
+.integrity-status.warn{background:var(--warnbg);color:var(--warn)}
+.integrity-status.bad{background:var(--badbg);color:var(--bad)}
+.integrity-pct{font-size:32px;font-weight:900;line-height:1.2;flex:none}
+.integrity-pct.small-pct{font-size:24px;margin:4px 0}
+.issue-list{margin:6px 0;padding-inline-start:20px;line-height:1.9}
+.issue-list li{margin:4px 0}
+.shift-ful-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--sp2)}
+.suggestion{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;border:1.5px solid var(--line);
+  border-radius:16px;padding:14px 16px;margin:10px 0;background:var(--card)}
+.suggestion .btn{min-height:48px}
+.rostergrid tr.pinned-row td.name{box-shadow:inset 4px 0 0 #7c3aed}
+.cellbtn.pinned-cell{cursor:not-allowed;opacity:.85;outline:2px solid color-mix(in srgb,#7c3aed 55%,transparent);outline-offset:-2px}
+.cellbtn:disabled{cursor:not-allowed}
+@media(max-width:640px){
+  .integrity-panel{padding:14px}
+  .integrity-status{flex-wrap:wrap;padding:12px}
+  .integrity-pct{font-size:26px}
+  .modal-card.wide{width:96vw;padding:18px 14px}
+  .invite-panel .row .btn{flex:1}
+  .suggestion .btn{width:100%}
+  .person-actions .btn{flex:1 1 auto}
+}
+.integrity-panel h2,.integrity-panel h3{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.msg svg{display:inline-block;vertical-align:-4px}

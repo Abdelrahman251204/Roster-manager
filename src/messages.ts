@@ -19,7 +19,7 @@ const derivedCache = new WeakMap<MessageInput, {
 function derived(input: MessageInput) {
   let d = derivedCache.get(input)
   if (!d) {
-    d = { ful: fulfilment(input.people, input.prefs, input.assignments, input.submittedIds, input.cfg.bands),
+    d = { ful: fulfilment(input.people, input.prefs, input.assignments, input.submittedIds, input.cfg.bands, input.cfg.quotas),
           ranks: priorityRanks(input.prefs, input.submittedAt, input.cfg, input.month) }
     derivedCache.set(input, d)
   }

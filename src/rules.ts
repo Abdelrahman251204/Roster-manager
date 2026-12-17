@@ -20,6 +20,7 @@ export interface RoomRulesConfig {
   monthLabel: string // Arabic month name for messages, e.g. "يناير"
   shiftNames?: Record<string, string> // custom names; falls back to SHIFT_AR/code
   restAfterShifts?: string[] // shifts that close the next day (default: ['N'] if present)
+  exemptions?: string[] // per-person exempted rule codes, skipped for that person
 }
 
 export interface Violation {
@@ -130,15 +131,20 @@ export function validatePreferences(entries: DayEntry[], cfg: RoomRulesConfig): 
       message: `الحد ${cfg.maxUnavailableDays} أيام مش متاح. إنت مسجّل ${off} خلاص، فلو محتاج تغيّر شيل يوم من التلاتة الأول.` })
   }
 
-  return out
+  const exempt = new Set(cfg.exemptions ?? [])
+  return exempt.size ? out.filter((v) => !exempt.has(v.code)) : out
 }
 
 export const blocking = (v: Violation[]) => v.filter((x) => x.severity === 'block')
 
 // ---- Build rules (PRD §8.2) -------------------------------------------------
+export interface PersonCustomLike {
+  quotas: Record<string, number>; exemptions: string[]; reason?: string
+}
 export interface BuildPerson {
   id: string; fullName: string; protected?: boolean; excluded?: boolean
   mirrorOf?: string | null; mirrorTolerance?: number
+  pinned?: boolean; custom?: PersonCustomLike | null
 }
 export interface BuildCell { personId: string; day: number; shift: Shift; department?: string | null }
 export interface BuildConfig extends RoomRulesConfig {
@@ -160,7 +166,10 @@ export function validateAssignments(
   assignments: BuildCell[],
   prefs: Array<{ personId: string; day: number; shift?: Shift | null; unavailable?: boolean }>,
   cfg: BuildConfig,
-  opts: { firstDayLock?: Record<string, Shift | null> | null; checkCoverage?: boolean } = {},
+  opts: { firstDayLock?: Record<string, Shift | null> | null; checkCoverage?: boolean
+    // Baseline cells a pinned person's assignments must match exactly
+    // (previous assignments, or their submitted preferences). R-32.
+    pinnedAssignments?: Record<string, BuildCell[]> | null } = {},
 ): Violation[] {
   const out: Violation[] = []
   const disabled = new Set(cfg.disabledRules ?? [])
@@ -174,24 +183,26 @@ export function validateAssignments(
   const nameOf = (id: string) => people.find((p) => p.id === id)?.fullName ?? id
 
   for (const person of people) {
+    const exempt = new Set(person.custom?.exemptions ?? [])
+    const pushP = (v: Violation) => { if (!exempt.has(v.code)) push(v) }
     const mine = byPerson.get(person.id) ?? []
     if (person.excluded && mine.length)
       push({ code: 'R-27', severity: 'block', personId: person.id,
         message: `${person.fullName} موجود في الروستر وهو مشال من الروستر.` })
     // R-22 exact quota
     for (const s of cfg.shiftTypes) {
-      const quota = cfg.quotas[s]
+      const quota = person.custom?.quotas?.[s] ?? cfg.quotas[s]
       if (quota == null || person.excluded) continue
       const n = mine.filter((c) => c.shift === s).length
       if (n !== quota)
-        push({ code: 'R-22', severity: 'block', personId: person.id,
+        pushP({ code: 'R-22', severity: 'block', personId: person.id,
           message: `${person.fullName} ${n < quota ? 'ناقص' : 'زايد'}: ${n} من ${quota} ${cfg.shiftNames?.[s] ?? SHIFT_AR[s] ?? s}.` })
     }
     // R-31: R-01/R-02/R-05 re-checked on assignments
     for (const v of validatePreferences(mine.map((c) => ({ day: c.day, shift: c.shift })),
-      { ...cfg, quotas: {} })) {
+      { ...cfg, quotas: {}, exemptions: person.custom?.exemptions ?? [] })) {
       if (['R-01', 'R-02', 'R-05'].includes(v.code))
-        push({ code: 'R-31', severity: 'block', personId: person.id, day: v.day,
+        pushP({ code: 'R-31', severity: 'block', personId: person.id, day: v.day,
           message: `${person.fullName}: ${v.message}` })
     }
     // R-28 can't-attend never assigned; R-23 protected untouched
@@ -199,7 +210,7 @@ export function validateAssignments(
     for (const c of mine) {
       const pref = prefMap.get(`${person.id}|${c.day}`)
       if (pref?.unavailable)
-        push({ code: 'R-28', severity: 'block', personId: person.id, day: c.day,
+        pushP({ code: 'R-28', severity: 'block', personId: person.id, day: c.day,
           message: `${person.fullName} عامل يوم ${c.day} «مش متاح» وهو متعيّن له. شيل الشيفت.` })
       if (person.protected && pref?.shift !== c.shift) changedProtected++
     }
@@ -208,14 +219,14 @@ export function validateAssignments(
       const missing = prefDays.filter((p) => !mine.some((c) => c.day === p.day && c.shift === p.shift)).length
       const changed = Math.max(changedProtected, missing)
       if (changed > 0)
-        push({ code: 'R-23', severity: 'block', personId: person.id,
+        pushP({ code: 'R-23', severity: 'block', personId: person.id,
           message: `رغبة ${person.fullName} اتغيّرت في ${changed} أيام. ده ممنوع إلا لو إنت قلته.` })
     }
     // R-25 one room/department per day (duplicate day cells)
     const seen = new Set<number>()
     for (const c of mine) {
       if (seen.has(c.day))
-        push({ code: 'R-25', severity: 'block', personId: person.id, day: c.day,
+        pushP({ code: 'R-25', severity: 'block', personId: person.id, day: c.day,
           message: `${person.fullName} متعيّن يوم ${c.day} في مكانين.` })
       seen.add(c.day)
     }
@@ -224,8 +235,19 @@ export function validateAssignments(
       const locked = opts.firstDayLock[person.id]
       const actual = mine.find((c) => c.day === 1)?.shift ?? null
       if (locked !== actual)
-        push({ code: 'R-26', severity: 'block', personId: person.id, day: 1,
+        pushP({ code: 'R-26', severity: 'block', personId: person.id, day: 1,
           message: `يوم 1 عند ${person.fullName} مقفول زي ما اتسلّم، والتعديل محتاج تأكيد صريح.` })
+    }
+    // R-32 pinned: assignments must match the pinned baseline exactly.
+    if (person.pinned && opts.pinnedAssignments && person.id in opts.pinnedAssignments) {
+      const base = new Map((opts.pinnedAssignments[person.id] ?? []).map((c) => [c.day, c.shift]))
+      const actual = new Map(mine.map((c) => [c.day, c.shift]))
+      let diff = 0
+      for (const d of new Set([...base.keys(), ...actual.keys()]))
+        if (base.get(d) !== actual.get(d)) diff++
+      if (diff > 0)
+        pushP({ code: 'R-32', severity: 'block', personId: person.id,
+          message: `${person.fullName} مثبّت (pinned) واتغيّر في ${diff} أيام. فك التثبيت الأول لو التغيير مقصود.` })
     }
   }
   // R-24 mirror tolerance
@@ -233,7 +255,7 @@ export function validateAssignments(
     if (!person.mirrorOf) continue
     const diff = mirrorDiff(byPerson.get(person.id) ?? [], byPerson.get(person.mirrorOf) ?? [])
     const tol = person.mirrorTolerance ?? 2
-    if (diff > tol)
+    if (diff > tol && !(person.custom?.exemptions ?? []).includes('R-24'))
       push({ code: 'R-24', severity: 'block', personId: person.id,
         message: `${person.fullName} و${nameOf(person.mirrorOf)} فرقهم ${diff} شيفتات والمسموح ${tol}.` })
   }

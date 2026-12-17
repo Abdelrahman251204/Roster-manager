@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS people (
   review_status TEXT NOT NULL DEFAULT 'listed', -- listed|pending|approved|rejected|merged
   source TEXT NOT NULL DEFAULT 'owner',      -- owner|self
   merged_into TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,         -- round 4: assignments never change
+  custom_json TEXT,                          -- {quotas,exemptions,reason} per person
+  invite_token TEXT,                         -- personal invite link token (unique)
   created_at TEXT NOT NULL,
   UNIQUE (room_id, code)
 );
@@ -187,3 +190,7 @@ CREATE TABLE IF NOT EXISTS group_seeds (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Round 4 invite token unique index (idx_people_invite_token) is created by
+-- migrate() AFTER the additive people columns, so live DBs created before
+-- invite_token existed do not fail schema application.

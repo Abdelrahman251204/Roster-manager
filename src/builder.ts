@@ -20,7 +20,7 @@
 // reports the resulting R-22/R-21/R-26 violation. Same for a lock that
 // clashes with a can't-attend day (R-28 wins, R-26 is reported).
 
-import { dailyRange, daysInMonthOf, feasibility, monthLabelOf, restAfterShifts } from './domain.ts'
+import { dailyRange, daysInMonthOf, effectiveQuotas, feasibility, monthLabelOf, restAfterShifts } from './domain.ts'
 import type { AssignCell, Person, PrefCell, RoomConfig } from './domain.ts'
 import { validateAssignments } from './rules.ts'
 import type { Shift, Violation } from './rules.ts'
@@ -33,6 +33,12 @@ export interface BuildInput {
   cfg: RoomConfig
   month: string                    // '2027-01'
   firstDayLock?: Record<string, Shift | null> | null
+  // Round 4: pinned people keep these assignments exactly when present
+  // (otherwise exactly their submitted preferences); custom quotas are the
+  // exact per-person target; force builds despite R-29 infeasibility so
+  // pinned/custom conflicts surface as violations instead of a refusal.
+  previousAssignments?: AssignCell[]
+  force?: boolean
 }
 
 export interface BuildResult {
@@ -81,7 +87,9 @@ class Builder {
   private dim: number
   private shifts: Shift[]
   private shiftIdx = new Map<Shift, number>()
-  private quota: number[]             // per shift index
+  private quota: number[]             // base quota per shift index
+  private quotaOf: number[][] = []    // [person][shiftIdx] effective (custom-aware)
+  private exempt: Array<Set<string>> = []
   private rangeMin: number[][]        // [day][shiftIdx]
   private rangeMax: number[][]
   private target: number[]            // mean daily count per shift index
@@ -125,7 +133,13 @@ class Builder {
       this.rangeMin.push(this.shifts.map((s) => dailyRange(cfg, month, d, s).min))
       this.rangeMax.push(this.shifts.map((s) => dailyRange(cfg, month, d, s).max))
     }
-    this.target = this.quota.map((q) => (P * q) / this.dim)
+    this.quotaOf = this.people.map((person) => {
+      const eff = effectiveQuotas(cfg.quotas, person)
+      return this.shifts.map((sh) => eff[sh] ?? 0)
+    })
+    this.exempt = this.people.map((person) => new Set(person.custom?.exemptions ?? []))
+    this.target = this.shifts.map((_, si) =>
+      this.quotaOf.reduce((sum, q) => sum + q[si], 0) / this.dim)
 
     this.prefAt = Array.from({ length: P }, () => Array<Shift | null>(this.dim).fill(null))
     this.unavailable = Array.from({ length: P }, () => Array<boolean>(this.dim).fill(false))
@@ -185,14 +199,21 @@ class Builder {
     if (shift) { this.counts[p][this.shiftIdx.get(shift)!]++; this.dayCounts[d][this.shiftIdx.get(shift)!]++ }
   }
 
+  private frozenPerson(p: number): boolean {
+    return !!(this.people[p].protected || this.people[p].pinned)
+  }
+
   /** Hard-rule check for one person's row (R-01/R-02/R-05/R-28). */
   private rowHardOk(p: number): boolean {
     const row = this.grid[p]
+    const ex = this.exempt[p]
     for (let d = 0; d < this.dim; d++) {
       if (!row[d]) continue
-      if (this.unavailable[p][d]) return false
-      if (row[d] && this.restAfter.has(row[d]!) && d + 1 < this.dim && row[d + 1]) return false
+      if (this.unavailable[p][d] && !ex.has('R-28')) return false
+      if (row[d] && this.restAfter.has(row[d]!) && d + 1 < this.dim && row[d + 1]
+        && !ex.has('R-01') && !ex.has('R-02') && !ex.has('R-31')) return false
     }
+    if (ex.has('R-05') || ex.has('R-31')) return true
     for (let start = 0; start + 7 <= this.dim; start++) {
       let n = 0
       for (let d = start; d < start + 7; d++) if (row[d]) n++
@@ -203,13 +224,16 @@ class Builder {
 
   /** Can shift s go at (p,d) respecting hard rules, quota and coverage max? */
   private canPlace(p: number, d: number, s: Shift): boolean {
-    if (this.grid[p][d] || this.frozen[p][d] || this.unavailable[p][d]) return false
-    if (this.people[p].protected) return false // protected rows are frozen to prefs
+    const ex = this.exempt[p]
+    if (this.grid[p][d] || this.frozen[p][d] || (this.unavailable[p][d] && !ex.has('R-28'))) return false
+    if (this.frozenPerson(p)) return false // protected/pinned rows are frozen
     const si = this.shiftIdx.get(s)!
-    if (this.counts[p][si] >= this.quota[si]) return false
+    if (this.counts[p][si] >= this.quotaOf[p][si]) return false
     if (this.dayCounts[d][si] >= this.rangeMax[d][si]) return false
-    if (d > 0 && this.grid[p][d - 1] && this.restAfter.has(this.grid[p][d - 1]!)) return false
-    if (this.restAfter.has(s) && d + 1 < this.dim && this.grid[p][d + 1]) return false
+    const restExempt = ex.has('R-01') || ex.has('R-02') || ex.has('R-31')
+    if (!restExempt && d > 0 && this.grid[p][d - 1] && this.restAfter.has(this.grid[p][d - 1]!)) return false
+    if (!restExempt && this.restAfter.has(s) && d + 1 < this.dim && this.grid[p][d + 1]) return false
+    if (ex.has('R-05') || ex.has('R-31')) return true
     // R-05: every 7-day window containing d must stay within the cap.
     for (let start = Math.max(0, d - 6); start <= Math.min(d, this.dim - 7); start++) {
       let n = 1
@@ -223,21 +247,35 @@ class Builder {
 
   private seed() {
     const { input } = this
-    // 1. Protected people: preferences exactly, frozen (R-23). Forced even
-    //    over quota/coverage; validateAssignments reports any clash.
+    // 1. Protected people: preferences exactly, frozen (R-23). Pinned people
+    //    (round 4): previous assignments exactly when they exist, otherwise
+    //    submitted preferences exactly; never moved by fill/local search.
+    //    Forced even over quota/coverage; validateAssignments reports clashes.
+    const prevByPerson = new Map<string, AssignCell[]>()
+    for (const a of input.previousAssignments ?? []) {
+      if (!prevByPerson.has(a.personId)) prevByPerson.set(a.personId, [])
+      prevByPerson.get(a.personId)!.push(a)
+    }
     this.people.forEach((person, p) => {
-      if (!person.protected) return
-      for (let d = 0; d < this.dim; d++) {
-        this.frozen[p][d] = true
-        const s = this.prefAt[p][d]
-        if (s && !this.unavailable[p][d]) this.setCell(p, d, s)
+      if (!person.protected && !person.pinned) return
+      const prev = person.pinned ? (prevByPerson.get(person.id) ?? []) : []
+      for (let d = 0; d < this.dim; d++) this.frozen[p][d] = true
+      if (prev.length) {
+        for (const a of prev)
+          if (a.day >= 1 && a.day <= this.dim && this.shiftIdx.has(a.shift))
+            this.setCell(p, a.day - 1, a.shift)
+      } else {
+        for (let d = 0; d < this.dim; d++) {
+          const s = this.prefAt[p][d]
+          if (s && !this.unavailable[p][d]) this.setCell(p, d, s)
+        }
       }
     })
     // 2. First-day lock (R-26), frozen. Protected rows already frozen win;
     //    a can't-attend day is never assigned (R-28 wins over the lock).
     if (input.firstDayLock) {
       this.people.forEach((person, p) => {
-        if (person.protected || !(person.id in input.firstDayLock!)) return
+        if (this.frozenPerson(p) || !(person.id in input.firstDayLock!)) return
         const locked = input.firstDayLock![person.id]
         this.frozen[p][0] = true
         if (locked && this.shiftIdx.has(locked) && !this.unavailable[p][0]) {
@@ -250,7 +288,7 @@ class Builder {
     //    submitters are the ones the fill has to move.
     const cells: Array<{ p: number; d: number; s: Shift }> = []
     this.people.forEach((person, p) => {
-      if (person.protected || !this.submitted[p]) return
+      if (this.frozenPerson(p) || !this.submitted[p]) return
       for (let d = 0; d < this.dim; d++) {
         const s = this.prefAt[p][d]
         if (s) cells.push({ p, d, s })
@@ -279,7 +317,7 @@ class Builder {
     score += 40 * ((c - this.target[si]) ** 2 - (c + 1 - this.target[si]) ** 2)
     // Quota urgency: a person with few feasible days left for the shifts
     // they still owe must be placed now, not after the month fills up.
-    const remaining = this.quota[si] - this.counts[p][si]
+    const remaining = this.quotaOf[p][si] - this.counts[p][si]
     score += 120 * (remaining / Math.max(1, feasibleDays))
     if (feasibleDays <= remaining) score += 5000
     // Preferences: an unseeded preference that fits now is kept; assigning a
@@ -320,7 +358,7 @@ class Builder {
         // urgency in the score, the list drives the candidate scan.
         const feasible = this.people.map((person, p) => {
           const days: number[] = []
-          if (person.protected || this.counts[p][si] >= this.quota[si]) return days
+          if (this.frozenPerson(p) || this.counts[p][si] >= this.quotaOf[p][si]) return days
           for (let d = 0; d < this.dim; d++) if (this.canPlace(p, d, s)) days.push(d)
           return days
         })
@@ -343,7 +381,7 @@ class Builder {
   private rowCost(p: number): number {
     let cost = 0
     for (let si = 0; si < this.shifts.length; si++) {
-      cost += W_QUOTA * Math.abs(this.counts[p][si] - this.quota[si])
+      if (!this.exempt[p].has('R-22')) cost += W_QUOTA * Math.abs(this.counts[p][si] - this.quotaOf[p][si])
     }
     let offRun = 0
     for (let d = 0; d < this.dim; d++) {
@@ -426,11 +464,11 @@ class Builder {
       }
 
       for (let p = 0; p < P; p++) {
-        if (this.people[p].protected) continue
+        if (this.frozenPerson(p)) continue
         for (let si = 0; si < this.shifts.length; si++) {
           const s = this.shifts[si]
           // Add: person below quota for this shift.
-          if (this.counts[p][si] < this.quota[si]) {
+          if (this.counts[p][si] < this.quotaOf[p][si]) {
             for (let d = 0; d < this.dim; d++) {
               if (!this.grid[p][d] && !this.frozen[p][d] && !this.unavailable[p][d]
                 && this.dayCounts[d][si] < this.rangeMax[d][si]) {
@@ -439,7 +477,7 @@ class Builder {
             }
           }
           // Remove: person above quota for this shift.
-          if (this.counts[p][si] > this.quota[si]) {
+          if (this.counts[p][si] > this.quotaOf[p][si]) {
             for (let d = 0; d < this.dim; d++) {
               if (this.grid[p][d] === s && !this.frozen[p][d]) consider([{ p, d, shift: null }])
             }
@@ -449,7 +487,7 @@ class Builder {
         // quota, a preference, a mirror diff or a long off-run can only win
         // a few balance points, so it is not worth evaluating every round.
         const hasMirror = this.pairsByPerson[p].length > 0
-        const quotaOff = this.shifts.some((_, si) => this.counts[p][si] !== this.quota[si])
+        const quotaOff = this.shifts.some((_, si) => this.counts[p][si] !== this.quotaOf[p][si])
         let offRun = 0, longOffRun = false
         for (let d = 0; d < this.dim; d++) {
           offRun = this.grid[p][d] ? 0 : offRun + 1
@@ -496,7 +534,7 @@ class Builder {
       // Swap same shift between two people to restore a lost preference
       // when the wanted day is already at coverage max (move cannot help).
       for (let p = 0; p < P; p++) {
-        if (this.people[p].protected || !this.submitted[p]) continue
+        if (this.frozenPerson(p) || !this.submitted[p]) continue
         for (let b = 0; b < this.dim; b++) {
           const s = this.prefAt[p][b]
           if (!s || this.grid[p][b] === s || this.frozen[p][b] || this.unavailable[p][b]) continue
@@ -508,7 +546,7 @@ class Builder {
           }
           if (!myDays.length) continue
           for (let q = 0; q < P; q++) {
-            if (q === p || this.people[q].protected || this.grid[q][b] !== s || this.frozen[q][b]) continue
+            if (q === p || this.frozenPerson(q) || this.grid[q][b] !== s || this.frozen[q][b]) continue
             for (const a of myDays) {
               if (this.grid[q][a] || this.frozen[q][a] || this.unavailable[q][a]) continue
               consider([
@@ -524,15 +562,15 @@ class Builder {
       // coverage max — move someone else off a full day, then add. Only
       // generated while a quota deficit exists, so it costs nothing normally.
       for (let p = 0; p < P; p++) {
-        if (this.people[p].protected) continue
+        if (this.frozenPerson(p)) continue
         for (let si = 0; si < this.shifts.length; si++) {
-          if (this.counts[p][si] >= this.quota[si]) continue
+          if (this.counts[p][si] >= this.quotaOf[p][si]) continue
           const s = this.shifts[si]
           for (let b = 0; b < this.dim; b++) {
             if (this.grid[p][b] || this.frozen[p][b] || this.unavailable[p][b]) continue
             if (this.dayCounts[b][si] < this.rangeMax[b][si]) continue // plain add covers it
             for (let q = 0; q < P; q++) {
-              if (q === p || this.people[q].protected || this.grid[q][b] !== s || this.frozen[q][b]) continue
+              if (q === p || this.frozenPerson(q) || this.grid[q][b] !== s || this.frozen[q][b]) continue
               for (let c = 0; c < this.dim; c++) {
                 if (this.grid[q][c] || this.frozen[q][c] || this.unavailable[q][c]) continue
                 if (this.dayCounts[c][si] >= this.rangeMax[c][si]) continue
@@ -578,8 +616,8 @@ class Builder {
 export function buildRoster(input: BuildInput): BuildResult {
   const { cfg, month } = input
   const active = input.people.filter((p) => !p.excluded)
-  const feas = feasibility(active.length, cfg, month)
-  if (!feas.ok) {
+  const feas = feasibility(active.length, cfg, month, active)
+  if (!feas.ok && !input.force) {
     // R-29: refuse to build, show the arithmetic, distribute nothing.
     return { assignments: [], violations: [], feasibility: feas, changedCells: 0 }
   }
@@ -615,7 +653,14 @@ export function buildRoster(input: BuildInput): BuildResult {
     disabledRules: cfg.disabledRules,
     shiftNames: Object.fromEntries(cfg.shifts.map((s) => [s.code, s.name])),
     restAfterShifts: restAfterShifts(cfg),
-  }, { firstDayLock: input.firstDayLock ?? null })
+  }, { firstDayLock: input.firstDayLock ?? null,
+    pinnedAssignments: Object.fromEntries(active.filter((p) => p.pinned).map((p) => {
+      const prev = (input.previousAssignments ?? []).filter((a) => a.personId === p.id)
+      const base = prev.length ? prev
+        : input.prefs.filter((x) => x.personId === p.id && x.shift && !x.unavailable)
+            .map((x) => ({ personId: p.id, day: x.day, shift: x.shift! }))
+      return [p.id, base]
+    })) })
 
   return { assignments, violations, feasibility: feas, changedCells: best!.changedCells }
 }
