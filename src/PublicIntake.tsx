@@ -7,6 +7,8 @@ import { api, copyText, toast } from './api.ts'
 import { validatePreferences, blocking } from './rules.ts'
 import type { DayEntry, Shift } from './rules.ts'
 import { WEEKDAYS_AR, weekdayOf, shiftName, shiftColor } from './domain.ts'
+import { Icon, LogoMark, ThemeIcon } from './icons.tsx'
+const hoursLabel = (s: any) => s ? `${s.start}–${s.end}${s.end <= s.start ? ' تاني يوم' : ''}` : ''
 
 export default function PublicIntake({ shareToken, theme, toggleTheme }:
   { shareToken: string; theme?: string; toggleTheme?: () => void }) {
@@ -17,7 +19,9 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   const [editCode, setEditCode] = useState('')
   const [needsCode, setNeedsCode] = useState(false)
   const [matches, setMatches] = useState<Array<{ id: string; name: string }>>([])
-  const [person, setPerson] = useState<{ id: string; name: string } | null>(null)
+  const [person, setPerson] = useState<{ id: string; name: string; unlisted?: boolean } | null>(null)
+  const [mode, setMode] = useState<'listed' | 'unlisted'>('listed')
+  const [similar, setSimilar] = useState<Array<{ id: string; name: string }> | null>(null)
   const [entries, setEntries] = useState<DayEntry[]>([])
   const [counts, setCounts] = useState<Record<string, number>>({})
   const [dayOpen, setDayOpen] = useState<number | null>(null)
@@ -67,6 +71,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
     setBusy(true); setError('')
     try {
       const r = await api(`/api/public/${shareToken}/identify`, { body: { personId, name, phone, editCode } })
+      if (r.similar) { setSimilar(r.similar); return }
       if (r.candidates) { setMatches(r.candidates); return }
       if (r.needsCode) { setNeedsCode(true); setName(r.person.name); setError(r.message); return }
       setNeedsCode(false)
@@ -79,7 +84,27 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
       setEntries(serverEntries.length ? serverEntries : (draft ? JSON.parse(draft) : []))
       setCounts(r.counts ?? {})
       if (r.published) setPublished(r)
-      toast(r.submitted ? `أهلًا ${r.person.name} — رغبتك المسجلة قدامك، عدّل وابعت تاني` : `أهلًا ${r.person.name} 👋 اختار أيامك`)
+      toast(r.submitted ? `أهلًا ${r.person.name} — رغبتك المسجلة قدامك، عدّل وابعت تاني` : `أهلًا ${r.person.name} — اختار أيامك`)
+    } catch (e: any) { setError(e.message) } finally { setBusy(false) }
+  }
+  async function identifyUnlisted(confirmUnlisted = false) {
+    setBusy(true); setError('')
+    try {
+      const r = await api(`/api/public/${shareToken}/identify`,
+        { body: { unlisted: true, name, phone, editCode, confirmUnlisted } })
+      if (r.similar) { setSimilar(r.similar); return }
+      setSimilar(null)
+      if (r.needsCode) { setNeedsCode(true); setName(r.person.name); setError(r.message); return }
+      setNeedsCode(false)
+      setPerson(r.person)
+      setAlreadySubmitted(!!r.submitted)
+      localStorage.setItem(`roster_name_${shareToken}`, r.person.name)
+      const draft = localStorage.getItem(`roster_draft_${shareToken}_${r.person.id}`)
+      const serverEntries: DayEntry[] = r.entries ?? []
+      setEntries(serverEntries.length ? serverEntries : (draft ? JSON.parse(draft) : []))
+      setCounts(r.counts ?? {})
+      if (r.published) setPublished(r)
+      toast(`أهلًا ${r.person.name} — اختار أيامك`)
     } catch (e: any) { setError(e.message) } finally { setBusy(false) }
   }
   function choose(day: number, choice: Shift | 'off' | 'clear') {
@@ -102,22 +127,14 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
         { body: { personId: person!.id, name: person!.name, phone, editCode, entries } })
       setResult(r)
       localStorage.removeItem(`roster_draft_${shareToken}_${person!.id}`)
-      toast('رغبتك وصلت ✓')
+      toast('رغبتك وصلت')
       scrollTo({ top: 0, behavior: 'smooth' })
     } catch (e: any) {
       setError(e.message + ' — اختياراتك محفوظة على الشاشة، جرّب تبعت تاني.')
     } finally { setBusy(false) }
   }
-  async function addMe() {
-    setBusy(true)
-    try {
-      const r = await api(`/api/public/${shareToken}/add-me`, { body: { name, phone } })
-      setResult({ message: r.message, warnings: [] })
-    } catch (e: any) { setError(e.message) } finally { setBusy(false) }
-  }
-
   if (error && !info) return <main className="wrap narrow"><div className="card">
-    <div className="empty"><span className="big">🔗</span><div className="msg err">{error}</div>
+    <div className="empty"><div className="empty-ic"><Icon name="link" size={32} /></div><div className="msg err">{error}</div>
     <p>اتأكد إن اللينك كامل زي ما وصلك، أو كلّم الأدمن يبعتلك اللينك الجديد.</p></div></div></main>
   if (!info) return <main className="wrap narrow"><div className="card">
     <div className="skeleton" style={{ height: 36, width: '60%' }} />
@@ -131,32 +148,39 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
   for (let s = 1; s + 6 <= info.daysInMonth; s++)
     max7 = Math.max(max7, entries.filter((e) => e.shift && e.day >= s && e.day < s + 7).length)
   const step = result ? 3 : person ? 2 : 1
-  const restNames = (info.cfg.shifts ?? []).filter((s: any) => s.restAfter).map((s: any) => s.name)
 
   return (
     <main className="wrap narrow">
       <div className="hero">
-        <div className="logo"><div className="logo-mark">🗓️</div>
+        <div className="logo"><LogoMark size={46} />
           <div><h1 style={{ margin: 0 }}>{info.roomName}</h1>
             <p className="sub" style={{ margin: 0 }}>
               {info.monthLabel ? `روستر ${info.monthLabel} · ` : ''}تسجيل الرغبات</p></div></div>
         {toggleTheme && <button className="icon-btn" onClick={toggleTheme} aria-label="الوضع الليلي">
-          {theme === 'dark' ? '☀️' : '🌙'}</button>}
+          <ThemeIcon theme={theme} /></button>}
       </div>
 
       <div className="steps" aria-hidden>
         <i className={step >= 1 ? 'on' : ''} /><i className={step >= 2 ? 'on' : ''} /><i className={step >= 3 ? 'on' : ''} />
       </div>
       <p className="small" style={{ marginTop: -6 }}>
-        {step === 1 ? '١ من ٣ — اكتب اسمك' : step === 2 ? '٢ من ٣ — اختار أيامك' : '٣ من ٣ — خلصنا ✓'}
+        {step === 1 ? 'خطوة 1 من 3 — اكتب اسمك' : step === 2 ? 'خطوة 2 من 3 — اختار أيامك' : 'خطوة 3 من 3 — خلصنا'}
       </p>
 
       <div className="card">
+        <div className="shift-legend">
+          {(info.cfg.shifts ?? []).map((s: any) => (
+            <div key={s.code} className="legend-card">
+              <span className="chip" style={{ background: s.color }}>{s.code}</span>
+              <b>{s.name}</b>
+              <span className="hours">{hoursLabel(s)}</span>
+              {quotas[s.code] != null && <span className="small">حصتك {quotas[s.code]} في الشهر</span>}
+              {s.restAfter && <span className="small">بيقفل تاني يوم راحة</span>}
+            </div>
+          ))}
+        </div>
         <p className="sub">
-          {(info.cfg.shifts ?? []).map((s: any) =>
-            `${s.name} ${s.start}–${s.end}${quotas[s.code] != null ? ` (حصتك ${quotas[s.code]})` : ''}`).join(' · ')}
-          {restNames.length > 0 && <><br />ال{restNames.join(' وال')} بيقفل اليوم اللي بعده (راحة).</>}
-          <br />أقصى {info.cfg.maxShiftsPer7Days} شيفتات في أي 7 أيام،
+          أقصى {info.cfg.maxShiftsPer7Days} شيفتات في أي 7 أيام،
           و{info.cfg.maxUnavailableDays} أيام «مش متاح» كحد أقصى.
           {info.intakeClosesAt && <><br />التسجيل بيقفل: {String(info.intakeClosesAt).replace('T', ' ').slice(0, 16)}</>}
           <br /><b>مفيش كود عشان تبدأ</b> — بعد ما تبعت هيطلعلك كود تعديل تحتفظ بيه لو عايز تعدّل بعدين.
@@ -167,14 +191,39 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
         {!person && !result && (
           <>
             <h2>إنت مين؟</h2>
-            <label>الاسم بالثلاثي زي الكشف</label>
-            <input value={name} onChange={(e) => onName(e.target.value)}
-              placeholder="ابدأ اكتب اسمك وهيظهرلك" autoComplete="name" autoFocus={!name} />
-            {matches.length > 0 && (
+            <div className="segmented" role="tablist" aria-label="نوع التسجيل">
+              <button className={mode === 'listed' ? 'on' : ''}
+                onClick={() => { setMode('listed'); setSimilar(null) }}>اسمي في القائمة</button>
+              <button className={mode === 'unlisted' ? 'on' : ''}
+                onClick={() => { setMode('unlisted'); setSimilar(null) }}>اسمي مش موجود</button>
+            </div>
+            {mode === 'unlisted' && (
+              <div className="msg warn">انت مش موجود في القائمة اللي الأدمن رفعها — عادي، سجّل رغبتك
+                هنا وهتتحفظ فورًا، وهتبان عند الأدمن بعلامة «مش في القائمة» عشان يراجعك ويضيفك.</div>
+            )}
+            <label>{mode === 'listed' ? 'الاسم بالثلاثي زي الكشف' : 'اسمك بالكامل'}</label>
+            <input value={name}
+              onChange={(e) => { setSimilar(null); mode === 'listed' ? onName(e.target.value) : setName(e.target.value) }}
+              placeholder={mode === 'listed' ? 'ابدأ اكتب اسمك وهيظهرلك' : 'الاسم ثلاثي'}
+              autoComplete="name" autoFocus={!name} />
+            {mode === 'listed' && matches.length > 0 && (
               <div>{matches.map((m) => (
                 <button key={m.id} className="choice" disabled={busy}
-                  onClick={() => { setName(m.name); identify(m.id) }}>👤 {m.name}</button>
+                  onClick={() => { setName(m.name); identify(m.id) }}>{m.name}</button>
               ))}</div>
+            )}
+            {similar && similar.length > 0 && (
+              <div className="review-panel" style={{ marginTop: 14 }}>
+                <b>في أسماء شبه اسمك في القائمة — يمكن انت واحد منهم؟</b>
+                {similar.map((s) => (
+                  <button key={s.id} className="choice" disabled={busy}
+                    onClick={() => { setMode('listed'); setSimilar(null); setName(s.name); identify(s.id) }}>
+                    {s.name} — ده أنا</button>
+                ))}
+                <button className="btn secondary big" style={{ marginTop: 10 }} disabled={busy}
+                  onClick={() => identifyUnlisted(true)}>
+                  لا، أنا مش حد منهم — كمّل كمش في القائمة</button>
+              </div>
             )}
             {needsCode && <>
               <label>كود التعديل (طلعلك بعد ما سجّلت)</label>
@@ -185,20 +234,22 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
             <label>الموبايل (اختياري — عشان الأدمن يوصلك لو احتاج)</label>
             <input value={phone} onChange={(e) => setPhone(e.target.value)}
               inputMode="tel" autoComplete="tel" placeholder="01xxxxxxxxx" />
-            <button className="btn big" style={{ marginTop: 16 }} disabled={busy || name.trim().length < 3}
-              onClick={() => identify()}>
-              {busy ? 'ثواني…' : needsCode ? 'افتح رغبتي للتعديل ←' : 'كمّل واختار أيامي ←'}</button>
-            <button className="btn secondary big" style={{ marginTop: 10 }}
-              disabled={busy || name.trim().length < 3} onClick={addMe}>
-              اسمي مش في الكشف — ابعت طلب إضافة</button>
-            <p className="small">اسمك مش ظاهر؟ اتأكد من كتابته زي الكلية بالظبط،
-              ولو لسه مش موجود ابعت طلب إضافة والأدمن هيضيفك.</p>
+            {!similar && (
+              <button className="btn big" style={{ marginTop: 16 }} disabled={busy || name.trim().length < 3}
+                onClick={() => mode === 'listed' ? identify() : identifyUnlisted(false)}>
+                {busy ? 'ثواني…'
+                  : needsCode ? 'افتح رغبتي للتعديل'
+                    : mode === 'listed' ? 'كمّل واختار أيامي' : 'سجّل رغبتي واختار أيامي'}</button>
+            )}
+            <p className="small">{mode === 'listed'
+              ? 'اسمك مش ظاهر؟ دوس «اسمي مش موجود» فوق وسجّل عادي — رغبتك هتتسجل وهتبان عند الأدمن مميّزة.'
+              : 'بعد ما تبعت هيطلعلك كود تعديل تحتفظ بيه، زي أي حد في القائمة بالظبط.'}</p>
           </>
         )}
 
         {person && published?.published && (
           <>
-            <h2>أيامك في الروستر يا {person.name} 🎉</h2>
+            <h2>أيامك في الروستر يا {person.name}</h2>
             {published.fulfilment?.pct != null &&
               <p>رغبتك اتحققت {published.fulfilment.matched} من {published.fulfilment.requested} ({published.fulfilment.pct}%)</p>}
             <div className="monthgrid">
@@ -225,6 +276,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
         {person && !published?.published && !result && (
           <>
             <h2>أهلًا {person.name} — اختار أيامك</h2>
+            {person.unlisted && <div className="msg warn">انت مش موجود في القائمة — رغبتك هتتسجل عادي
+              وهتبان عند الأدمن مميّزة «مش في القائمة» لحد ما يعتمدك.</div>}
             {alreadySubmitted && <div className="msg ok">إنت مسجّل قبل كده، ودي رغبتك الحالية.
               عدّل اللي تحبه وابعت تاني — ترتيبك في الأولوية هيفضل زي أول مرة.</div>}
             <p className="small">دوس على أي يوم تختار شيفته، أو قول «مش متاح». اختياراتك بتتحفظ على موبايلك
@@ -271,7 +324,7 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
             <div className="sticky-actions">
               <button className="btn big" disabled={busy || info.closed || blocking(violations).length > 0}
                 onClick={submit}>
-                {busy ? 'بنبعت…' : alreadySubmitted ? 'ابعت التعديل' : 'ابعت رغبتي ✓'}</button>
+                {busy ? 'بنبعت…' : alreadySubmitted ? 'ابعت التعديل' : 'ابعت رغبتي'}</button>
               <p className="small" style={{ textAlign: 'center', margin: '8px 0 0' }}>
                 الأولوية باللي سجّل الأول — ولو عدّلت بعدين ترتيبك مش هيتغيّر.</p>
             </div>
@@ -280,15 +333,15 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
 
         {result && (
           <div className="empty" style={{ paddingTop: 10 }}>
-            <span className="big">✅</span>
+            <div className="empty-ic"><Icon name="check" size={34} /></div>
             <div className="msg ok" style={{ textAlign: 'right' }}><b>رغبتك وصلت.</b><br />{result.message}</div>
             {(result.warnings ?? []).map((w: any, i: number) =>
               <div key={i} className="msg warn" style={{ textAlign: 'right' }}>{w.message}</div>)}
-            {result.editCode && <div className="card" style={{ textAlign: 'center', margin: '14px 0' }}>
-              <p className="small" style={{ margin: 0 }}>كود التعديل بتاعك — احتفظ بيه 📸</p>
-              <div dir="ltr" style={{ fontSize: 34, fontWeight: 900, letterSpacing: 2, margin: '8px 0' }}>
-                {result.editCode}</div>
-              <button className="btn" onClick={() => copyText(result.editCode)}>انسخ الكود</button>
+            {result.editCode && <div className="edit-code-card">
+              <p className="small" style={{ margin: 0 }}>كود التعديل بتاعك — احتفظ بيه، صوّره دلوقتي</p>
+              <div className="code">{result.editCode}</div>
+              <button className="btn" onClick={() => copyText(result.editCode)}>
+                <Icon name="copy" size={17} /> انسخ الكود</button>
               <p className="small">صوّره سكرين شوت أو احفظه في نوتة. هتحتاجه مع اسمك لو عايز تعدّل رغبتك.
                 نسيته؟ أدمن الغرفة يقدر يجيبهولك.</p>
             </div>}
@@ -300,7 +353,8 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
 
       <details className="help"><summary>محتاج مساعدة؟</summary>
         <ul>
-          <li>اسمك مش ظاهر؟ اكتبه بالثلاثي زي كشف الكلية، أو ابعت «طلب إضافة».</li>
+          <li>اسمك مش ظاهر؟ دوس «اسمي مش موجود» وسجّل عادي — رغبتك هتتحفظ وهتبان عند الأدمن مميّزة عشان يضيفك.</li>
+          <li>أنواع الشيفتات المعتادة: مورنينج 08:00–14:00، لونج 08:00–17:00، نايت 20:00–08:00 تاني يوم — والمواعيد الفعلية لغرفتك مكتوبة فوق الجدول.</li>
           <li>غلطت في يوم؟ دوس عليه تاني وغيّره أو امسحه قبل ما تبعت.</li>
           <li>سجّلت وعايز تعدّل؟ افتح نفس اللينك، اكتب اسمك وكود التعديل اللي طلعلك، عدّل، وابعت — ترتيبك في الأولوية ثابت. نسيت الكود؟ كلّم أدمن الغرفة.</li>
           <li>يوم «مليان» معناه ناس كتير طلبته؛ رغبتك بتتسجل برضه والأولوية بالأسبق.</li>
@@ -321,13 +375,13 @@ export default function PublicIntake({ shareToken, theme, toggleTheme }:
                 <button key={s} className="choice" onClick={() => choose(dayOpen, s)}
                   style={picked ? { borderColor: sColor(s), background: sColor(s) + '18' } : {}}>
                   <span className="shift-dot" style={{ background: sColor(s), display: 'inline-block', marginInlineEnd: 8 }} />
-                  {sName(s)} ({info.cfg.shiftHours[s].start}–{info.cfg.shiftHours[s].end})
-                  {picked && ' ✓ مختار'}
+                  {sName(s)} ({hoursLabel(info.cfg.shiftHours[s])})
+                  {picked && ' — مختار'}
                   {max != null && <span className="small"> — اليوم: {c} من {max}{c >= max ? ' (مليان، الأولوية باللي سجّل الأول)' : ''}</span>}
                 </button>
               )
             })}
-            <button className="choice" onClick={() => choose(dayOpen, 'off')}>🚫 مش متاح اليوم ده</button>
+            <button className="choice" onClick={() => choose(dayOpen, 'off')}>مش متاح اليوم ده</button>
             <button className="choice" onClick={() => choose(dayOpen, 'clear')}>امسح اختيار اليوم</button>
             <button className="btn secondary big" onClick={() => setDayOpen(null)}>إلغاء</button>
           </div>

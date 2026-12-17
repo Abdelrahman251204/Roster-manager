@@ -4,7 +4,7 @@ import { validateAssignments } from '../src/rules.ts'
 
 const cfg = maternityKioskConfig()
 // T-08 impossible: 46 people x 10 Long = 460 < 15/day x 31 = 465
-const impossible = { ...cfg, daily: { L: { min: 15, max: 17 }, N: { min: 5, max: 7 } } }
+const impossible = { ...cfg, daily: { M: { min: 5, max: 7 }, L: { min: 15, max: 17 }, N: { min: 5, max: 7 } } }
 const f1 = feasibility(46, impossible, '2027-01')
 assert.equal(f1.ok, false)
 assert.ok(f1.lines.join(' ').includes('460'))
@@ -25,7 +25,7 @@ assert.equal(ful[0].pct, 50)
 assert.equal(ful[1].pct, null) // ما سجّلش, never scored 0
 
 // T-18 priority: earlier submitter keeps the slot, later flagged with position
-const small = { ...defaultConfig(), daily: { L: { min: 0, max: 1 }, N: { min: 0, max: 1 } } }
+const small = { ...defaultConfig(), daily: { M: { min: 0, max: 1 }, L: { min: 0, max: 1 }, N: { min: 0, max: 1 } } }
 const ranks = priorityRanks(
   [{ personId: 'late', day: 12, shift: 'N' }, { personId: 'early', day: 12, shift: 'N' }],
   new Map([['early', '2026-12-20T10:00:00Z'], ['late', '2026-12-20T11:00:00Z']]),

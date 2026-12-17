@@ -14,7 +14,7 @@ import { validatePreferences, validateAssignments, blocking, mirrorDiff } from '
 import type { Shift, DayEntry } from '../src/rules.ts'
 import {
   defaultConfig, daysInMonthOf, monthLabelOf, normalizeName, priorityRanks,
-  feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts,
+  feasibility, fulfilment, normalizeConfig, validateConfig, shiftName, restAfterShifts, similarNames, isPendingUnlisted,
 } from '../src/domain.ts'
 import type { RoomConfig, Person, PrefCell, AssignCell } from '../src/domain.ts'
 import { buildRoster, assignDepartments } from '../src/builder.ts'
@@ -67,6 +67,11 @@ async function migrate(env: Env) {
   }
   // Additive column for DBs created before edit_code existed (live-safe).
   await env.DB.prepare('ALTER TABLE submissions ADD COLUMN edit_code TEXT').run().catch(() => {})
+  // Additive unlisted-registration columns (2026-12-17, live-safe).
+  for (const col of ['listed INTEGER NOT NULL DEFAULT 1',
+    "review_status TEXT NOT NULL DEFAULT 'listed'", "source TEXT NOT NULL DEFAULT 'owner'",
+    'merged_into TEXT'])
+    await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
   migrated = true
 }
 const all = async (env: Env, sql: string, ...binds: unknown[]) =>
@@ -98,6 +103,8 @@ const parseCfg = (s: string): RoomConfig => normalizeConfig(JSON.parse(s))
 const personOut = (p: any): Person => ({
   id: p.id, code: p.code, fullName: p.full_name, phone: p.phone,
   protected: !!p.protected, mirrorOf: p.mirror_of, mirrorTolerance: p.mirror_tolerance, excluded: !!p.excluded,
+  listed: p.listed == null ? true : !!p.listed,
+  reviewStatus: p.review_status ?? 'listed', source: p.source ?? 'owner',
 })
 
 async function projectState(env: Env, projectId: string) {
@@ -212,7 +219,8 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
           (SELECT room_id FROM room_viewers WHERE account_id=?) ORDER BY r.created_at`, account.id, account.id)
     const out = []
     for (const r of rooms) {
-      const people = (await one(env, 'SELECT COUNT(*) n FROM people WHERE room_id=? AND excluded=0', r.id)).n
+      const people = (await one(env, "SELECT COUNT(*) n FROM people WHERE room_id=? AND excluded=0 AND review_status IN ('listed','approved')", r.id)).n
+      const unlistedPending = (await one(env, "SELECT COUNT(*) n FROM people WHERE room_id=? AND review_status='pending'", r.id)).n
       const project = await one(env, 'SELECT * FROM projects WHERE room_id=? ORDER BY month DESC LIMIT 1', r.id)
       let submitted = 0, outOfRange = 0
       if (project) {
@@ -232,7 +240,7 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
         id: r.id, name: r.name, status: r.status, shareToken: r.share_token, shareState: r.share_state,
         config: parseCfg(r.config_json), people, role: await roomRole(env, account, r.id),
         project: project ? { id: project.id, month: project.month, status: project.status, version: project.roster_version } : null,
-        submitted, outOfRange, createdAt: r.created_at,
+        submitted, outOfRange, unlistedPending, createdAt: r.created_at,
       })
     }
     return json({ rooms: out })
@@ -327,6 +335,62 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       await audit(env, roomId, null, account.email, 'room.share.regenerate')
       return json({ shareToken: token })
     }
+    if (seg[3] === 'people' && seg[4] && seg[5] === 'review' && method === 'POST') {
+      if (!write) return err('forbidden', 'مالكش صلاحية.', 403)
+      const p = await one(env, 'SELECT * FROM people WHERE id=? AND room_id=?', seg[4], roomId)
+      if (!p) return err('not_found', 'الشخص مش موجود.', 404)
+      const action = body.action
+      if (action === 'approve') {
+        await run(env, "UPDATE people SET listed=1, review_status='approved', excluded=0 WHERE id=?", p.id)
+        await audit(env, roomId, null, account.email, 'unlisted.approve', p.full_name)
+        return json({ ok: true, message: `${p.fullName ?? p.full_name} بقى في القائمة رسميًا.` })
+      }
+      if (action === 'reject') {
+        await run(env, "UPDATE people SET review_status='rejected', excluded=1 WHERE id=?", p.id)
+        await audit(env, roomId, null, account.email, 'unlisted.reject', p.full_name)
+        return json({ ok: true, message: 'اترفض واستُبعد من الروستر. تسجيله محفوظ في السجل.' })
+      }
+      if (action === 'merge') {
+        const target = await one(env, 'SELECT * FROM people WHERE id=? AND room_id=?', body.targetId, roomId)
+        if (!target || target.id === p.id) return err('bad_target', 'اختار الشخص الصح اللي هيدمج فيه.')
+        // Move prefs/submissions/assignments to target; target wins conflicts,
+        // earliest submitted_at (R-18 rank) is preserved.
+        const srcSubs = await all(env, 'SELECT * FROM submissions WHERE person_id=?', p.id)
+        for (const s of srcSubs) {
+          const existing = await one(env, 'SELECT * FROM submissions WHERE project_id=? AND person_id=?', s.project_id, target.id)
+          if (!existing)
+            await run(env, 'UPDATE submissions SET person_id=? WHERE id=?', target.id, s.id)
+          else {
+            if (s.submitted_at < existing.submitted_at)
+              await run(env, 'UPDATE submissions SET submitted_at=? WHERE id=?', s.submitted_at, existing.id)
+            await run(env, 'DELETE FROM submissions WHERE id=?', s.id)
+          }
+        }
+        const srcPrefs = await all(env, 'SELECT * FROM preferences WHERE person_id=?', p.id)
+        for (const pr of srcPrefs) {
+          const clash = await one(env, 'SELECT 1 x FROM preferences WHERE project_id=? AND person_id=? AND day=?',
+            pr.project_id, target.id, pr.day)
+          if (clash) await run(env, 'DELETE FROM preferences WHERE project_id=? AND person_id=? AND day=?',
+            pr.project_id, p.id, pr.day)
+          else await run(env, 'UPDATE preferences SET person_id=? WHERE project_id=? AND person_id=? AND day=?',
+            target.id, pr.project_id, p.id, pr.day)
+        }
+        const srcAssign = await all(env, 'SELECT * FROM assignments WHERE person_id=?', p.id)
+        for (const a of srcAssign) {
+          const clash = await one(env, 'SELECT 1 x FROM assignments WHERE project_id=? AND person_id=? AND day=?',
+            a.project_id, target.id, a.day)
+          if (clash) await run(env, 'DELETE FROM assignments WHERE project_id=? AND person_id=? AND day=?',
+            a.project_id, p.id, a.day)
+          else await run(env, 'UPDATE assignments SET person_id=? WHERE project_id=? AND person_id=? AND day=?',
+            target.id, a.project_id, p.id, a.day)
+        }
+        if (!target.phone && p.phone) await run(env, 'UPDATE people SET phone=? WHERE id=?', p.phone, target.id)
+        await run(env, "UPDATE people SET review_status='merged', excluded=1, merged_into=? WHERE id=?", target.id, p.id)
+        await audit(env, roomId, null, account.email, 'unlisted.merge', `${p.full_name} -> ${target.full_name}`)
+        return json({ ok: true, message: `اتدمج ${p.full_name} في ${target.full_name}، ورغباته وترتيبه اتنقلوا.` })
+      }
+      return err('bad_action', 'إجراء مش معروف.')
+    }
     if (seg[3] === 'people' && method === 'POST') {
       if (!write) return err('forbidden', 'مالكش صلاحية.', 403)
       const names = parseNames(body.names)
@@ -356,6 +420,20 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       await run(env, 'DELETE FROM people WHERE id=? AND room_id=?', seg[4], roomId)
       await audit(env, roomId, null, account.email, 'people.delete', seg[4])
       return json({ ok: true })
+    }
+    if (seg[3] === 'duplicate' && method === 'POST') {
+      if (role !== 'owner') return err('forbidden', 'نسخ الغرفة للمالك بس.', 403)
+      const id = uid()
+      const name = String(body.name ?? '').trim() || `${room.name} (نسخة)`
+      await run(env, 'INSERT INTO rooms (id,name,owner_id,share_token,share_state,config_json,status,created_at) VALUES (?,?,?,?,?,?,?,?)',
+        id, name, account.id, rand(10).toLowerCase(), 'open', room.config_json, 'open', now())
+      const srcPeople = await all(env, 'SELECT * FROM people WHERE room_id=? ORDER BY code', roomId)
+      for (const sp of srcPeople)
+        await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,protected,mirror_tolerance,excluded,listed,review_status,source,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, uid(), id, sp.code, sp.full_name, sp.phone, sp.protected,
+          sp.mirror_tolerance, sp.excluded, sp.listed ?? 1, sp.review_status ?? 'listed', sp.source ?? 'owner', now())
+      await audit(env, id, null, account.email, 'room.duplicate', room.name, { people: srcPeople.length })
+      return json({ id, people: srcPeople.length })
     }
     if (seg[3] === 'admins' && method === 'POST') {
       if (role !== 'owner') return err('forbidden', 'تعيين الأدمن للمالك بس.', 403)
@@ -425,7 +503,8 @@ async function insertPeople(env: Env, roomId: string, names: Array<{ name: strin
   for (const { name, phone } of names) {
     if (seen.has(normalizeName(name))) continue
     seen.add(normalizeName(name)); n++; added++
-    await run(env, 'INSERT INTO people (id,room_id,code,full_name,phone,created_at) VALUES (?,?,?,?,?,?)',
+    await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
+      VALUES (?,?,?,?,?,1,'listed','owner',?)`,
       uid(), roomId, 'P-' + String(n).padStart(3, '0'), name, phone ?? null, now())
   }
   return added
@@ -460,9 +539,13 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
   const action = seg[3]
 
   if (!action && method === 'GET') {
-    const violations = validateAssignments(state.people, state.assignments as any, state.prefs, rulesCfg,
+    const assignedIds = new Set(state.assignments.map((a: AssignCell) => a.personId))
+    const validationPeople = state.people.filter((p: Person) =>
+      !isPendingUnlisted(p) || assignedIds.has(p.id))
+    const violations = validateAssignments(validationPeople, state.assignments as any, state.prefs, rulesCfg,
       { firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null })
-    const feas = feasibility(state.people.filter((p: Person) => !p.excluded).length, cfg, state.project.month)
+    const includedCount = state.people.filter((p: Person) => !p.excluded && !isPendingUnlisted(p)).length
+    const feas = feasibility(includedCount, cfg, state.project.month)
     return json({
       project: { id: state.project.id, name: state.project.name, month: state.project.month, status: state.project.status,
         version: state.project.roster_version, intakeClosesAt: state.project.intake_closes_at,
@@ -471,6 +554,9 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
       role, cfg, people: state.people, prefs: state.prefs, assignments: state.assignments,
       submissions: state.submissions.map((s: any) => ({ personId: s.person_id, submittedAt: s.submitted_at, updatedAt: s.updated_at, editCode: role === 'viewer' ? null : (s.edit_code ?? null) })),
       violations, feasibility: feas, exceptions: state.exceptions, exports: state.exports,
+      unlistedPending: state.people.filter((p: Person) => isPendingUnlisted(p))
+        .map((p: Person) => ({ id: p.id, name: p.fullName, phone: p.phone ?? null,
+          submitted: submittedIds.has(p.id) })),
       fulfilment: fulfilment(state.people, state.prefs, state.assignments, submittedIds, cfg.bands),
       ranks: Object.fromEntries(priorityRanks(state.prefs, submittedAt, cfg, state.project.month)),
     })
@@ -493,14 +579,17 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     return json({ ok: true })
   }
   if (action === 'build' && method === 'POST') {
-    const active = state.people.filter((p: Person) => !p.excluded)
+    const includeUnlisted = !!body.includeUnlisted
+    const buildPeople = state.people.filter((p: Person) =>
+      !p.excluded && (includeUnlisted || !isPendingUnlisted(p)))
+    const active = buildPeople
     const feas = feasibility(active.length, cfg, state.project.month)
     if (!feas.ok && !body.force) return err('infeasible', feas.lines.join('\n'), 422, { feasibility: feas })
     if (state.project.status === 'intake_open' && !body.confirmOpen)
       return err('intake_open', `التسجيل لسه مفتوح، وسجّل ${submittedIds.size} من ${active.length}. تبني على اللي موجود ولا تستنى؟`, 409,
         { submitted: submittedIds.size, total: active.length })
     const result = buildRoster({
-      people: state.people, prefs: state.prefs, submittedIds, submittedAt, cfg,
+      people: buildPeople, prefs: state.prefs, submittedIds, submittedAt, cfg,
       month: state.project.month,
       firstDayLock: state.project.first_day_lock_json ? JSON.parse(state.project.first_day_lock_json) : null,
     })
@@ -509,7 +598,7 @@ async function handleProject(req: Request, env: Env, seg: string[], body: any, a
     const version = state.project.roster_version + 1
     await saveAssignments(env, state, withDept, version)
     await audit(env, state.room.id, state.project.id, account.email, 'project.build', 'v' + version,
-      { changedCells: result.changedCells, violations: result.violations.length })
+      { changedCells: result.changedCells, violations: result.violations.length, includeUnlisted })
     return json({ version, changedCells: result.changedCells, violations: result.violations, feasibility: result.feasibility })
   }
   if (action === 'assignments' && method === 'PUT') {
@@ -644,7 +733,9 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
   if (action === 'autocomplete' && req.method === 'POST') {
     const q = normalizeName(String(body.q ?? ''))
     if (q.length < 3) return json({ matches: [] }) // privacy: matches only, after 3+ chars
-    return json({ matches: people.filter((p: Person) => normalizeName(p.fullName).includes(q))
+    return json({ matches: people.filter((p: Person) =>
+        p.reviewStatus !== 'pending' && p.reviewStatus !== 'rejected' && p.reviewStatus !== 'merged' &&
+        normalizeName(p.fullName).includes(q))
       .slice(0, 8).map((p: Person) => ({ id: p.id, name: p.fullName })) })
   }
   if (action === 'add-me' && req.method === 'POST') {
@@ -662,11 +753,33 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     let person: Person | undefined
     if (body.personId) person = people.find((p: Person) => p.id === body.personId)
     if (!person && body.name) {
-      const matches = people.filter((p: Person) => normalizeName(p.fullName) === normalizeName(body.name))
+      const matches = people.filter((p: Person) => normalizeName(p.fullName) === normalizeName(body.name) &&
+        p.reviewStatus !== 'merged' && p.reviewStatus !== 'rejected')
       if (matches.length > 1) return { candidates: matches.map((p: Person) => ({ id: p.id, name: p.fullName })) }
       person = matches[0]
     }
-    if (!person) return { error: err('R-15', 'الاسم اللي كتبته مش مطابق للاسم اللي في الكشف. اكتب اسمك بالثلاثي زي الكلية، ولو الاسم مكتوب غلط في الكشف كلّم الأدمن.', 422) }
+    if (!person && body.unlisted) {
+      // Not on the owner's list: still register normally, flagged pending
+      // for owner review (user, 2026-12-17). Similar listed names are
+      // suggested first (typo guard) but never block proceeding.
+      const typed = String(body.name ?? '').trim()
+      if (typed.length < 3) return { error: err('invalid', 'اكتب اسمك بالثلاثي.') }
+      const listedPeople = people.filter((p: Person) =>
+        p.reviewStatus === 'listed' || p.reviewStatus === 'approved')
+      const similar = similarNames(typed, listedPeople)
+      if (similar.length && !body.confirmUnlisted)
+        return { similar: similar.map((p: Person) => ({ id: p.id, name: p.fullName })) }
+      const count = (await one(env, 'SELECT COUNT(*) n FROM people WHERE room_id=?', room.id)).n as number
+      const id = uid()
+      await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
+        VALUES (?,?,?,?,?,0,'pending','self',?)`,
+        id, room.id, 'U-' + String(count + 1).padStart(3, '0'), typed, body.phone ?? null, now())
+      await audit(env, room.id, project.id, typed, 'unlisted.register', typed)
+      person = { id, code: 'U-' + String(count + 1).padStart(3, '0'), fullName: typed,
+        phone: body.phone ?? null, listed: false, reviewStatus: 'pending', source: 'self' }
+      people.push(person)
+    }
+    if (!person) return { error: err('R-15', 'الاسم اللي كتبته مش في القائمة. اتأكد من كتابته بالثلاثي، أو دوس «اسمي مش موجود» وسجّل عادي — الأدمن هيشوفك مميّز عنده ويراجعك.', 422) }
     const sub = state.submissions.find((s: any) => s.person_id === person!.id)
     // First submission needs NO code. Editing an existing submission needs
     // the edit code issued after that first submission (user, 2026-12-17).
@@ -682,6 +795,8 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const r: any = await identify()
     if (r.error) return r.error
     if (r.candidates) return json({ candidates: r.candidates })
+    if (r.similar) return json({ similar: r.similar,
+      message: 'فيه اسم قريب من اللي كتبته في القائمة. قصدك حد من دول؟ لو لأ، كمّل وسجّل عادي.' })
     if (r.needsCode) return json({ needsCode: true, person: { id: r.person.id, name: r.person.fullName },
       message: 'إنت مسجّل قبل كده. اكتب كود التعديل اللي طلعلك بعد التسجيل عشان تشوف رغبتك وتعدّلها. نسيته؟ كلّم أدمن الغرفة يجيبهولك.' })
     const counts: Record<string, number> = {}
@@ -691,7 +806,7 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const myPrefs = state.prefs.filter((p: PrefCell) => p.personId === r.person.id)
     const ful = fulfilment([r.person], state.prefs, state.assignments, new Set(submittedAt.keys()), cfg.bands)[0]
     return json({
-      person: { id: r.person.id, name: r.person.fullName },
+      person: { id: r.person.id, name: r.person.fullName, unlisted: isPendingUnlisted(r.person) },
       entries: myPrefs.map((p: PrefCell) => ({ day: p.day, shift: p.shift ?? undefined, unavailable: !!p.unavailable })),
       submitted: !!r.sub, counts, closed, published,
       myDays: published ? mine : [], fulfilment: published ? ful : null,
@@ -705,6 +820,7 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
     const r: any = await identify()
     if (r.error) return r.error
     if (r.candidates) return json({ candidates: r.candidates }, 409)
+    if (r.similar) return json({ similar: r.similar }, 409)
     if (r.needsCode)
       return err('need_code', 'التعديل محتاج كود التعديل اللي طلعلك بعد التسجيل. نسيته؟ كلّم أدمن الغرفة.', 401)
     if (r.sub && cfg.intake.allowEdits === false)
@@ -759,9 +875,13 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
         warnings.push({ code: 'R-13', severity: 'warn', day: e.day,
           message: `ال${shiftName(cfg, e.shift)} يوم ${e.day} اتملى (${total} من ${rk.cap})، بس إنت سابق اللي سجّلوا بعده، فاليوم ليك لحد دلوقتي.` })
     }
-    return json({ ok: true, editCode, warnings,
-      message: isNew ? 'اتسجلت ✓ ده كود التعديل بتاعك — احتفظ بيه (صوّره أو انسخه)، هتحتاجه لو عايز تعدّل رغبتك.'
-        : 'رغبتك اتعدّلت ووصلت ✓ ترتيبك الأصلي في الأولوية زي ما هو.' })
+    const unlisted = isPendingUnlisted(person)
+    return json({ ok: true, editCode, warnings, unlisted,
+      message: (unlisted
+        ? 'انت مش موجود في القائمة اللي الأدمن رفعها، بس رغبتك اتسجلت عادي وهتبان عنده مميّزة «مش في القائمة» عشان يراجعك ويضيفك. '
+        : '') + (isNew
+        ? 'اتسجلت ✓ ده كود التعديل بتاعك — احتفظ بيه (صوّره أو انسخه)، هتحتاجه لو عايز تعدّل رغبتك.'
+        : 'رغبتك اتعدّلت ووصلت ✓ ترتيبك الأصلي في الأولوية زي ما هو.') })
   }
   return err('not_found', 'مش موجود.', 404)
 }

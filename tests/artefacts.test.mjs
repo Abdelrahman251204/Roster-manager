@@ -207,7 +207,7 @@ assert.ok(m1.startsWith('أهلًا عبد الرحمن شاكر 👋'))
 assert.ok(m1.includes('روستر كشك ولادة, يناير 2027 نزل.'))
 assert.ok(m1.includes('أيامك (3 شيفت):'))
 assert.ok(m1.includes('السبت 2 يناير, لونج (08:00–17:00)'), m1)   // 2 Jan 2027 = Saturday
-assert.ok(m1.includes('التلات 5 يناير, نايت (20:00–08:00)'), m1)   // 5 Jan 2027 = Tuesday
+assert.ok(m1.includes('التلات 5 يناير, نايت (20:00–08:00 تاني يوم)'), m1)   // 5 Jan 2027 = Tuesday
 assert.ok(m1.includes('رغبتك اتحققت: 2 من 3 (66.7%).'), m1)
 assert.ok(m1.includes('اتغيّر لك يوم 9: طلبت لونج، والروستر نايت.'), m1)
 assert.ok(m1.includes('لو فيه حاجة غلط، كلّمني قبل 28 ديسمبر 11:59 بالليل.'))

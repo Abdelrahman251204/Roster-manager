@@ -137,22 +137,58 @@ export const WEEKDAYS_AR = ['الأحد','الاتنين','التلات','الأ
 
 export function defaultConfig(): RoomConfig {
   return {
-    shiftTypes: ['L', 'N'],
-    shiftHours: { L: { start: '08:00', end: '17:00' }, N: { start: '20:00', end: '08:00' }, M: { start: '08:00', end: '14:00' } },
-    daily: { L: { min: 14, max: 17 }, N: { min: 5, max: 7 } },
-    quotas: { L: 10, N: 4 },
-    maxShiftsPer7Days: 4,
+    shiftTypes: ['M', 'L', 'N'],
+    shiftHours: { M: { start: '08:00', end: '14:00' }, L: { start: '08:00', end: '17:00' }, N: { start: '20:00', end: '08:00' } },
+    daily: { M: { min: 5, max: 7 }, L: { min: 14, max: 17 }, N: { min: 5, max: 7 } },
+    quotas: { M: 4, L: 10, N: 4 },
+    maxShiftsPer7Days: 5,
     maxConsecutiveDaysOff: 5,
     maxUnavailableDays: 3,
     disabledRules: [],
     rotation: null,
     shifts: [
+      { code: 'M', name: 'مورنينج', start: '08:00', end: '14:00', quota: 4, min: 5, max: 7, color: '#d97706', restAfter: false },
       { code: 'L', name: 'لونج', start: '08:00', end: '17:00', quota: 10, min: 14, max: 17, color: '#2563eb', restAfter: false },
       { code: 'N', name: 'نايت', start: '20:00', end: '08:00', quota: 4, min: 5, max: 7, color: '#7c3aed', restAfter: true },
     ],
     bands: { greenAbove: 90, yellowMin: 70, yellowMax: 80 },
     intake: { closeDaysBefore: 3, allowEdits: true },
   }
+}
+
+/** Easy room-creation wizard: owner gives Morning/Long/Night counts per
+ *  person (+ people count); coverage defaults are derived arithmetically
+ *  (people x quota / days, band around the daily average) and explained in
+ *  the UI. Everything stays editable afterwards in settings. */
+export function wizardConfig(input: {
+  morning: number; long: number; night: number; peopleCount?: number; daysInMonth?: number
+}): { cfg: RoomConfig; total: number; lines: string[] } {
+  const days = input.daysInMonth ?? 31
+  const people = Math.max(1, input.peopleCount ?? 46)
+  const derive = (quota: number) => {
+    if (quota <= 0) return { min: 0, max: 0 }
+    const perDay = (people * quota) / days
+    const min = Math.max(0, Math.min(Math.floor(perDay), Math.round(perDay * 0.92)))
+    const max = Math.max(Math.ceil(perDay), Math.round(perDay * 1.15))
+    return { min, max, perDay }
+  }
+  const m = derive(input.morning), l = derive(input.long), n = derive(input.night)
+  const cfg = normalizeConfig({
+    shifts: [
+      { code: 'M', name: 'مورنينج', start: '08:00', end: '14:00', quota: input.morning, min: m.min, max: m.max, color: '#d97706', restAfter: false },
+      { code: 'L', name: 'لونج', start: '08:00', end: '17:00', quota: input.long, min: l.min, max: l.max, color: '#2563eb', restAfter: false },
+      { code: 'N', name: 'نايت', start: '20:00', end: '08:00', quota: input.night, min: n.min, max: n.max, color: '#7c3aed', restAfter: true },
+    ].filter((s) => s.quota > 0),
+  })
+  const total = input.morning + input.long + input.night
+  const lines = [
+    `كل شخص: ${input.morning} مورنينج + ${input.long} لونج + ${input.night} نايت = ${total} شيفت في الشهر.`,
+    ...cfg.shifts.map((s) => {
+      const d = derive(s.quota)
+      return `${s.name} ${s.start}–${s.end}${s.end <= s.start ? ' تاني يوم' : ''}: ${people} شخص × ${s.quota} ÷ ${days} يوم ≈ ${(d.perDay ?? 0).toFixed(1)} في اليوم، فالتغطية اتظبطت ${s.min}–${s.max} (قابلة للتعديل في الإعدادات).`
+    }),
+  ]
+  return { cfg, total, lines }
 }
 
 /** Maternity-kiosk starting point (PRD §13): seed/config, not hard-coded logic. */
@@ -165,7 +201,12 @@ export function maternityKioskConfig(): RoomConfig {
 export interface Person {
   id: string; code: string; fullName: string; phone?: string | null
   protected?: boolean; mirrorOf?: string | null; mirrorTolerance?: number; excluded?: boolean
+  listed?: boolean; reviewStatus?: string; source?: string
 }
+export const isPendingUnlisted = (p: Person) => p.reviewStatus === 'pending'
+/** Human hours label; overnight shifts say so explicitly (Night 20:00-08:00). */
+export const shiftHoursLabel = (s: { start: string; end: string }) =>
+  `${s.start}–${s.end}${s.end <= s.start ? ' تاني يوم' : ''}`
 export interface PrefCell { personId: string; day: number; shift?: Shift | null; unavailable?: boolean }
 export interface AssignCell { personId: string; day: number; shift: Shift; department?: string | null; source?: string }
 
@@ -267,3 +308,38 @@ export function priorityRanks(
 export const normalizeName = (s: string) =>
   s.replace(/[ً-ٰٟ]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
     .replace(/\s+/g, ' ').trim()
+
+/** Close-name suggestions for unlisted registration (typo/duplicate guard).
+ *  Returns listed people whose normalised name shares most tokens or is a
+ *  small edit distance away. Suggestion only — never blocks registration. */
+export function similarNames<T extends { fullName: string }>(typed: string, people: T[], limit = 4): T[] {
+  const q = normalizeName(typed)
+  if (q.length < 3) return []
+  const qTokens = new Set(q.split(' ').filter((x) => x.length >= 2))
+  const lev = (a: string, b: string) => {
+    const d = Array.from({ length: b.length + 1 }, (_, i) => i)
+    for (let i = 1; i <= a.length; i++) {
+      let prev = d[0]; d[0] = i
+      for (let j = 1; j <= b.length; j++) {
+        const cur = d[j]
+        d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1))
+        prev = cur
+      }
+    }
+    return d[b.length]
+  }
+  return people
+    .map((p) => {
+      const n = normalizeName(p.fullName)
+      const tokens = n.split(' ').filter((x) => x.length >= 2)
+      const shared = tokens.filter((x) => qTokens.has(x)).length
+      const score = shared * 10 - lev(q, n)
+      const close = n.includes(q) || q.includes(n) || shared >= Math.min(2, qTokens.size) ||
+        lev(q, n) <= Math.max(2, Math.floor(q.length / 4))
+      return { p, score, close }
+    })
+    .filter((x) => x.close)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((x) => x.p)
+}

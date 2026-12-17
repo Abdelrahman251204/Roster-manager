@@ -45,7 +45,7 @@ export function personMessage(input: MessageInput, personId: string): string {
     const hours = input.cfg.shiftHours[a.shift]
     lines.push(
       `${WEEKDAYS_AR[weekdayOf(input.month, a.day)]} ${a.day} ${monthLabel}, ` +
-      `${shiftName(input.cfg, a.shift)} (${hours.start}–${hours.end})`,
+      `${shiftName(input.cfg, a.shift)} (${hours.start}–${hours.end}${hours.end <= hours.start ? ' تاني يوم' : ''})`,
     )
   }
 

@@ -91,7 +91,7 @@ function dayByDay(data: PdfData): string {
         .map((a) => nameOf.get(a.personId) ?? a.personId)
       const hours = data.cfg.shiftHours[shift]
       return `<section class="shift-col" data-shift="${shift}">
-        <h3>${shiftName(data.cfg, shift)} <span class="hours">(${hours.start}–${hours.end})</span></h3>
+        <h3>${shiftName(data.cfg, shift)} <span class="hours">(${hours.start}–${hours.end}${hours.end <= hours.start ? ' تاني يوم' : ''})</span></h3>
         <p class="headcount">العدد: ${names.length}</p>
         <ul>${names.map((n) => `<li>${esc(n)}</li>`).join('') || '<li>—</li>'}</ul>
       </section>`

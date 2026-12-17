@@ -3,6 +3,7 @@ import { api, copyText, download, token, toast } from './api.ts'
 import { ConfigEditor, NamesInput } from './ConfigEditor.tsx'
 import { shareLink } from './App.tsx'
 import { statusAr } from './App.tsx'
+import { Icon, ThemeIcon } from './icons.tsx'
 import {
   WEEKDAYS_AR, weekdayOf, daysInMonthOf, coverage, normalizeConfig, shiftName, shiftColor,
 } from './domain.ts'
@@ -10,16 +11,23 @@ import type { RoomConfig, Person, PrefCell, AssignCell } from './domain.ts'
 import type { Shift } from './rules.ts'
 
 const TABS = [
-  ['dashboard', 'الداشبورد', '🏠'], ['analytics', 'التحليلات', '📊'], ['people', 'الناس', '👥'],
-  ['rules', 'الإعدادات', '⚙️'], ['prefs', 'الرغبات', '✍️'], ['builder', 'البناء', '🧩'],
-  ['violations', 'مخالفات', '⚠️'], ['exports', 'تصدير', '📁'], ['messages', 'الرسايل', '💬'], ['audit', 'السجل', '🧾'],
+  ['dashboard', 'الداشبورد', 'home'], ['prefs', 'الرغبات', 'edit'], ['builder', 'البناء', 'grid'],
+  ['people', 'الناس', 'users'], ['analytics', 'التحليلات', 'chart'],
+  ['violations', 'مخالفات', 'alert'], ['exports', 'تصدير', 'download'],
+  ['messages', 'الرسايل', 'message'], ['rules', 'الإعدادات', 'settings'], ['audit', 'السجل', 'list'],
 ] as const
+const PRIMARY_TABS = TABS.slice(0, 4)
+const MORE_TABS = TABS.slice(4)
+export const initials = (name: string) =>
+  name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join(' ')
+export const UnlistedBadge = () => <span className="badge unlisted">مش في القائمة</span>
 
 export default function RoomView({ roomId, account, back, theme, toggleTheme }: { roomId: string; account: any; back: () => void; theme?: string; toggleTheme?: () => void }) {
   const [data, setData] = useState<any>(null)
   const [projectId, setProjectId] = useState<string>('')
   const [state, setState] = useState<any>(null)
   const [tab, setTab] = useState<string>('dashboard')
+  const [moreOpen, setMoreOpen] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [month, setMonth] = useState(() => {
@@ -57,45 +65,77 @@ export default function RoomView({ roomId, account, back, theme, toggleTheme }: 
   const write = data.role === 'owner' || data.role === 'admin'
   const shareUrl = `${location.origin}/r/${room.shareToken}`
 
+  const pendingUnlisted: any[] = state?.unlistedPending ?? []
   return (
     <main className="wrap">
-      <div className="row spread">
-        <div>
-          <div className="row"><button className="btn small secondary" onClick={back}>← كل الغرف</button>
-          {toggleTheme && <button className="icon-btn" onClick={toggleTheme} aria-label="الوضع الليلي">{theme === 'dark' ? '☀️' : '🌙'}</button>}</div>
-          <h1 style={{ marginTop: 10 }}>{room.name}</h1>
-          <p className="sub">دورك: {data.role === 'owner' ? 'المالك' : data.role === 'admin' ? 'أدمن الغرفة' : 'مشاهد'}
-            {room.shareState !== 'open' && <> · <b style={{ color: 'var(--warn)' }}>اللينك مقفول</b></>}</p>
-          <div className="share-box">
-            <code dir="ltr">{shareUrl}</code>
-            <button className="btn small" onClick={() => shareLink(shareUrl, room.name)}>شارك في واتساب</button>
-            <button className="btn small secondary" onClick={() => copyText(shareUrl)}>انسخ</button>
-            {write && <button className="btn small secondary" onClick={() => {
-              if (confirm('لينك جديد هيوقف القديم فورًا. متأكد؟'))
-                act(() => api(`/api/rooms/${roomId}/share/regenerate`, { body: {} }), 'اتعمل لينك جديد، القديم وقف.')
-            }}>لينك جديد</button>}
-            {write && <button className="btn small secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`, {
-              method: 'PATCH', body: { shareState: room.shareState === 'open' ? 'closed' : 'open' } }),
-              room.shareState === 'open' ? 'اللينك اتقفل.' : 'اللينك اتفتح.')}>
-              {room.shareState === 'open' ? 'اقفل اللينك' : 'افتح اللينك'}</button>}
+      <div className="topbar">
+        <button className="btn small secondary" onClick={back}><Icon name="back" size={17} /> كل الغرف</button>
+        <span className="grow" />
+        {toggleTheme && <button className="icon-btn" onClick={toggleTheme} aria-label="الوضع الليلي">
+          <ThemeIcon theme={theme} /></button>}
+      </div>
+      <div className="card room-head">
+        <div className="room-title-row">
+          <div className="grow">
+            <h1>{room.name}</h1>
+            <div className="row" style={{ marginTop: 6 }}>
+              <span className="badge">{data.role === 'owner' ? 'المالك' : data.role === 'admin' ? 'أدمن الغرفة' : 'مشاهد'}</span>
+              {room.shareState !== 'open' && <span className="badge warn">اللينك مقفول</span>}
+              {pendingUnlisted.length > 0 &&
+                <span className="badge unlisted">{pendingUnlisted.length} سجّل من بره القائمة</span>}
+            </div>
           </div>
         </div>
-        <div>
-          <label>الشهر (المشروع)</label>
-          <div className="row">
-            <select value={projectId} onChange={(e) => setProjectId(e.target.value)} style={{ width: 220 }}>
-              {!data.projects.length && <option value="">لسه مفيش شهر</option>}
-              {data.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name} — {statusAr(p.status)} v{p.version}</option>)}
-            </select>
-            {write && <>
-              <input type="month" value={month} onChange={(e) => { setMonth(e.target.value); localStorage.setItem('roster_month_' + roomId, e.target.value) }} style={{ width: 170 }} />
-              <button className="btn small" onClick={() => act(async () => {
-                const r = await api(`/api/rooms/${roomId}/projects`, { body: { month } })
-                setProjectId(r.id); return r
-              }, 'اتفتح شهر جديد والتسجيل شغال على اللينك.')}>شهر جديد</button>
-            </>}
-          </div>
+        <p className="section-label" style={{ marginTop: 18 }}>لينك تسجيل الرغبات — ابعته في جروب الواتساب</p>
+        <div className="share-url">
+          <Icon name="link" size={19} />
+          <code>{shareUrl}</code>
         </div>
+        <div className="action-grid">
+          <button className="btn" onClick={() => shareLink(shareUrl, room.name)}>
+            <Icon name="share" size={18} /> شارك في واتساب</button>
+          <button className="btn secondary" onClick={() => copyText(shareUrl)}>
+            <Icon name="copy" size={18} /> انسخ اللينك</button>
+          {write && <button className="btn secondary" onClick={() => {
+            if (confirm('لينك جديد هيوقف القديم فورًا. متأكد؟'))
+              act(() => api(`/api/rooms/${roomId}/share/regenerate`, { body: {} }), 'اتعمل لينك جديد، القديم وقف.')
+          }}><Icon name="refresh" size={18} /> لينك جديد</button>}
+          {write && <button className="btn secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`, {
+            method: 'PATCH', body: { shareState: room.shareState === 'open' ? 'closed' : 'open' } }),
+            room.shareState === 'open' ? 'اللينك اتقفل.' : 'اللينك اتفتح.')}>
+            <Icon name="lock" size={18} /> {room.shareState === 'open' ? 'اقفل اللينك' : 'افتح اللينك'}</button>}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <h2>الشهر (المشروع)</h2>
+          {state && <span className="badge">{statusAr(state.project.status)} · v{state.project.version}</span>}
+        </div>
+        <div className="month-grid">
+          <select value={projectId} aria-label="اختيار الشهر"
+            onChange={(e) => setProjectId(e.target.value)}>
+            {!data.projects.length && <option value="">لسه مفيش شهر</option>}
+            {data.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name} — {statusAr(p.status)} v{p.version}</option>)}
+          </select>
+          {write && <>
+            <input type="month" value={month} aria-label="شهر جديد"
+              onChange={(e) => { setMonth(e.target.value); localStorage.setItem('roster_month_' + roomId, e.target.value) }} />
+            <button className="btn" onClick={() => act(async () => {
+              const r = await api(`/api/rooms/${roomId}/projects`, { body: { month } })
+              setProjectId(r.id); return r
+            }, 'اتفتح شهر جديد والتسجيل شغال على اللينك.')}>
+              <Icon name="plus" size={18} /> شهر جديد</button>
+          </>}
+        </div>
+        {!data.projects.length && (
+          <div className="empty" style={{ padding: '24px 12px 8px' }}>
+            <div className="empty-ic"><Icon name="calendar" size={34} /></div>
+            <h2>اعمل أول شهر عشان التسجيل يشتغل</h2>
+            <p>اختار الشهر من فوق ودوس «شهر جديد» — التسجيل هيفتح على اللينك فورًا،
+              والبناء والنشر هيبقوا متاحين.</p>
+          </div>
+        )}
       </div>
 
       {error && <div className="msg err">{error}</div>}
@@ -123,27 +163,61 @@ export default function RoomView({ roomId, account, back, theme, toggleTheme }: 
         </div>
       )}
 
-      <div className="tabs">
+      {pendingUnlisted.length > 0 && write && (
+        <UnlistedReview pending={pendingUnlisted} people={data.people} roomId={roomId} act={act} />
+      )}
+
+      <div className="tabs" role="tablist" aria-label="أقسام الغرفة">
         {TABS.map(([k, label, ic]) => (
-          <button key={k} className={'tab' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>
-            {ic} {label}{k === 'violations' && state ? ` (${state.violations.length})` : ''}
+          <button key={k} role="tab" aria-selected={tab === k}
+            className={'tab' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>
+            <Icon name={ic} size={19} /> {label}
+            {k === 'violations' && state && state.violations.length > 0 &&
+              <span className="count">{state.violations.length}</span>}
+            {k === 'people' && pendingUnlisted.length > 0 &&
+              <span className="count" style={{ background: 'var(--warn)' }}>{pendingUnlisted.length}</span>}
           </button>
         ))}
       </div>
       <nav className="bottomnav" aria-label="أقسام الغرفة">
-        {TABS.map(([k, label, ic]) => (
-          <button key={k} className={tab === k ? 'on' : ''} onClick={() => { setTab(k); scrollTo({ top: 0, behavior: 'smooth' }) }}>
-            <span className="ic">{ic}</span>{label}{k === 'violations' && state && state.violations.length ? ` (${state.violations.length})` : ''}
+        {PRIMARY_TABS.map(([k, label, ic]) => (
+          <button key={k} className={tab === k ? 'on' : ''} aria-current={tab === k}
+            onClick={() => { setTab(k); scrollTo({ top: 0, behavior: 'smooth' }) }}>
+            <span className="pill"><Icon name={ic} size={23} /></span>{label}
+            {k === 'people' && pendingUnlisted.length > 0 &&
+              <span className="count">{pendingUnlisted.length}</span>}
           </button>
         ))}
+        <button className={MORE_TABS.some(([k]) => k === tab) ? 'on' : ''}
+          onClick={() => setMoreOpen(true)}>
+          <span className="pill"><Icon name="more" size={23} /></span>المزيد
+          {state && state.violations.length > 0 && <span className="count">{state.violations.length}</span>}
+        </button>
       </nav>
+      {moreOpen && <>
+        <div className="scrim" onClick={() => setMoreOpen(false)} />
+        <div className="sheet" role="dialog" aria-label="باقي أقسام الغرفة">
+          <h2>باقي الأقسام</h2>
+          <div className="more-grid">
+            {MORE_TABS.map(([k, label, ic]) => (
+              <button key={k} className={tab === k ? 'on' : ''}
+                onClick={() => { setTab(k); setMoreOpen(false); scrollTo({ top: 0, behavior: 'smooth' }) }}>
+                <Icon name={ic} size={22} /> {label}
+                {k === 'violations' && state && state.violations.length > 0 && ` (${state.violations.length})`}
+              </button>
+            ))}
+          </div>
+          <button className="btn secondary big" style={{ marginTop: 14 }}
+            onClick={() => setMoreOpen(false)}>إغلاق</button>
+        </div>
+      </>}
 
-      {!state && tab !== 'people' && tab !== 'rules' &&
-        <div className="card">اعمل شهر جديد من فوق عشان التسجيل والبناء يشتغلوا.</div>}
+      {!state && tab !== 'people' && tab !== 'rules' && data.projects.length > 0 &&
+        <div className="card"><div className="skeleton" /><div className="skeleton" style={{ width: '70%' }} /></div>}
       {state && tab === 'dashboard' && <Dashboard state={state} data={data} write={write} act={act} setTab={setTab} />}
       {state && tab === 'analytics' && <Analytics state={state} data={data} />}
       {tab === 'people' && <People data={data} state={state} roomId={roomId} write={write} owner={data.role === 'owner'} act={act} />}
-      {tab === 'rules' && <Rules data={data} roomId={roomId} write={write} act={act} />}
+      {tab === 'rules' && <Rules data={data} roomId={roomId} write={write} act={act} back={back} />}
       {state && tab === 'prefs' && <Prefs state={state} write={write} act={act} />}
       {state && tab === 'builder' && <Builder state={state} write={write} act={act} refresh={refresh} />}
       {state && tab === 'violations' && <Violations state={state} owner={data.role === 'owner'} act={act} />}
@@ -151,6 +225,51 @@ export default function RoomView({ roomId, account, back, theme, toggleTheme }: 
       {state && tab === 'messages' && <Messages state={state} />}
       {tab === 'audit' && <Audit data={data} state={state} />}
     </main>
+  )
+}
+
+function UnlistedReview({ pending, people, roomId, act }: any) {
+  const [targets, setTargets] = useState<Record<string, string>>({})
+  const listed = people.filter((p: Person) => p.reviewStatus === 'listed' || p.reviewStatus === 'approved')
+  return (
+    <div className="card" style={{ borderColor: 'var(--warn)' }}>
+      <div className="card-head">
+        <h2>سجّلوا من بره القائمة ({pending.length})</h2>
+        <span className="badge unlisted">محتاج مراجعة</span>
+      </div>
+      <p className="sub">دول دخلوا من اللينك وسجّلوا رغباتهم عادي، بس اسمهم مش في القائمة اللي رفعتها.
+        رغباتهم محفوظة ومميّزة، ومش هيخشوا البناء إلا لو اعتمدتهم أو فعّلت ضمّهم صراحة في البناء.</p>
+      {pending.map((u: any) => (
+        <div key={u.id} className="person-row">
+          <div className="avatar unlisted">{initials(u.name)}</div>
+          <div className="person-main">
+            <b>{u.name}</b> <UnlistedBadge />
+            <div className="small">{u.phone ? <span dir="ltr">{u.phone}</span> : 'من غير موبايل'} ·
+              {u.submitted ? ' سجّل رغبته خلاص' : ' لسه ما سلّمش رغبة'}</div>
+          </div>
+          <div className="person-actions">
+            <button className="btn small" onClick={() => act(() =>
+              api(`/api/rooms/${roomId}/people/${u.id}/review`, { body: { action: 'approve' } }),
+              `${u.name} بقى في القائمة رسميًا.`)}>
+              <Icon name="check" size={17} /> اعتمد وضيفه للقائمة</button>
+            <select aria-label={`دمج ${u.name} في`} style={{ width: 190, minHeight: 46 }}
+              value={targets[u.id] ?? ''} onChange={(e) => setTargets({ ...targets, [u.id]: e.target.value })}>
+              <option value="">ادمجه في شخص موجود…</option>
+              {listed.map((p: Person) => <option key={p.id} value={p.id}>{p.fullName}</option>)}
+            </select>
+            <button className="btn small secondary" disabled={!targets[u.id]}
+              onClick={() => act(() => api(`/api/rooms/${roomId}/people/${u.id}/review`,
+                { body: { action: 'merge', targetId: targets[u.id] } }),
+                'اتدمج، ورغباته وترتيبه اتنقلوا للشخص الصح.')}>ادمج</button>
+            <button className="btn small danger" onClick={() => {
+              if (confirm(`رفض ${u.name} واستبعاده من الروستر؟ تسجيله هيفضل في السجل.`))
+                act(() => api(`/api/rooms/${roomId}/people/${u.id}/review`, { body: { action: 'reject' } }),
+                  'اترفض واستُبعد.')
+            }}>ارفض</button>
+          </div>
+        </div>
+      ))}
+    </div>
   )
 }
 
@@ -178,6 +297,8 @@ function Dashboard({ state, data, write, act, setTab }: any) {
         <div className="card"><b>{state.violations.length}</b>مخالفة</div>
         <div className="card"><b>{out.length}</b>يوم/شيفت بره النطاق</div>
         <div className="card"><b>v{state.project.version}</b>{statusAr(state.project.status)}</div>
+        {(state.unlistedPending?.length ?? 0) > 0 &&
+          <div className="card"><b style={{ color: 'var(--warn)' }}>{state.unlistedPending.length}</b>مش في القائمة — راجعهم</div>}
       </div>
       <div className="card">
         <h2>خطة الشهر خطوة خطوة</h2>
@@ -218,11 +339,21 @@ function Dashboard({ state, data, write, act, setTab }: any) {
       <div className="card">
         <h2>لسه ما سجّلش ({notSubmitted.length})</h2>
         {notSubmitted.length
-          ? <>{notSubmitted.map((p: Person) => <span key={p.id} className="name-chip">{p.fullName}</span>)}
-              <div style={{ marginTop: 10 }}><button className="btn small secondary"
-                onClick={() => copyText(notSubmitted.map((p: Person) => p.fullName).join('\n'))}>
-                انسخ الأسماء عشان تذكّرهم</button></div></>
-          : <p>الكل سجّل 🎉</p>}
+          ? <>{notSubmitted.map((p: Person) => <span key={p.id} className="name-chip">{p.fullName}
+                {p.reviewStatus === 'pending' && <UnlistedBadge />}</span>)}
+              <div className="row" style={{ marginTop: 12 }}>
+                <button className="btn small secondary"
+                  onClick={() => copyText(notSubmitted.map((p: Person) => p.fullName).join('\n'))}>
+                  <Icon name="copy" size={16} /> انسخ الأسماء</button>
+                <button className="btn small"
+                  onClick={() => copyText(
+                    `يا جماعة، لسه ما سجّلش رغبته في روستر ${state.project.month}:\n` +
+                    notSubmitted.map((p: Person) => `• ${p.fullName}`).join('\n') +
+                    `\nسجّلوا من لينك الغرفة قبل ما التسجيل يقفل. اللي اسمه مش في القائمة يقدر يسجّل برضه من نفس اللينك.`)}>
+                  <Icon name="message" size={16} /> انسخ رسالة تذكير جاهزة للجروب</button>
+              </div>
+              <p className="small">التطبيق ما بيبعتش واتساب بنفسه — انسخ الرسالة والصقها في الجروب.</p></>
+          : <p className="msg ok">الكل سجّل. جاهز تبني الروستر.</p>}
       </div>
     </>
   )
@@ -275,7 +406,8 @@ function Analytics({ state, data }: any) {
         <table><thead><tr><th>الاسم</th><th>طلب</th><th>اتحقق</th><th>النسبة</th><th></th></tr></thead>
           <tbody>{state.fulfilment.map((f: any) => {
             const p = state.people.find((x: Person) => x.id === f.personId)
-            return <tr key={f.personId}><td>{p?.fullName}</td><td>{f.requested}</td><td>{f.matched}</td>
+            return <tr key={f.personId}><td>{p?.fullName}
+                {p?.reviewStatus === 'pending' && <> <UnlistedBadge /></>}</td><td>{f.requested}</td><td>{f.matched}</td>
               <td className={'band-' + f.band}>{f.pct != null ? f.pct + '%' : 'ما سجّلش'}</td>
               <td style={{ minWidth: 120 }}><div className="bar"><i className={f.band} style={{ width: (f.pct ?? 0) + '%' }} /></div></td></tr>
           })}</tbody></table>
@@ -289,55 +421,103 @@ function People({ data, state, roomId, write, owner, act }: any) {
   const [adminEmail, setAdminEmail] = useState('')
   const [adminRole, setAdminRole] = useState('admin')
   const [q, setQ] = useState('')
+  const [filter, setFilter] = useState('all')
   const [showAll, setShowAll] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
   const [editForm, setEditForm] = useState({ fullName: '', phone: '' })
   const people: Person[] = data.people
-  const filtered = people.filter((p) => !q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim()))
+  const pendingCount = people.filter((p) => p.reviewStatus === 'pending').length
+  const filtered = people.filter((p) =>
+    (filter === 'all' ? p.reviewStatus !== 'merged'
+      : filter === 'listed' ? (p.reviewStatus === 'listed' || p.reviewStatus === 'approved')
+        : filter === 'pending' ? p.reviewStatus === 'pending'
+          : filter === 'rejected' ? p.reviewStatus === 'rejected'
+            : p.excluded) &&
+    (!q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim())))
   const visible = showAll ? filtered : filtered.slice(0, 60)
+  const exportCsv = () => {
+    const rows = [['code', 'name', 'phone', 'status'],
+      ...people.filter((p) => p.reviewStatus !== 'merged')
+        .map((p) => [p.code, p.fullName, p.phone ?? '', p.reviewStatus ?? 'listed'])]
+    download('people.csv', '\uFEFF' + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n'),
+      'text/csv;charset=utf-8')
+  }
   return (
     <>
       <div className="card">
-        <div className="row spread"><h2>الناس ({people.length})</h2>
-          <input placeholder="دوّر باسم أو رقم…" value={q} style={{ maxWidth: 280 }}
-            onChange={(e) => setQ(e.target.value)} /></div>
-        <div className="scrollx"><table>
-          <thead><tr><th>الكود</th><th>الاسم بالثلاثي</th><th>الموبايل</th><th>محمي</th><th>زي (mirror)</th><th>مستبعد</th><th>كود التعديل</th><th></th></tr></thead>
-          <tbody>{visible.map((p) => (
-            <tr key={p.id} style={p.excluded ? { opacity: .5 } : {}}>
-              <td>{p.code}</td>
-              <td>{editing === p.id
-                ? <input value={editForm.fullName} style={{ minWidth: 170 }}
-                    onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })} />
-                : <b>{p.fullName}</b>}</td>
-              <td dir="ltr">{editing === p.id
-                ? <input value={editForm.phone} inputMode="tel" style={{ minWidth: 130 }}
-                    onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
-                : (p.phone ?? '—')}</td>
-              <td>{write ? <input type="checkbox" style={{ width: 22, height: 22, minHeight: 22 }} checked={!!p.protected}
-                onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { protected: e.target.checked } }))} />
-                : (p.protected ? 'أيوه' : 'لأ')}</td>
-              <td>{write ? <select value={p.mirrorOf ?? ''} style={{ width: 170, minHeight: 44 }}
-                onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { mirrorOf: e.target.value || null } }))}>
-                <option value="">—</option>
-                {people.filter((x) => x.id !== p.id).map((x) => <option key={x.id} value={x.id}>{x.fullName}</option>)}
-              </select> : (people.find((x) => x.id === p.mirrorOf)?.fullName ?? '—')}</td>
-              <td>{write ? <input type="checkbox" style={{ width: 22, height: 22, minHeight: 22 }} checked={!!p.excluded}
-                onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'PATCH', body: { excluded: e.target.checked } }))} />
-                : (p.excluded ? 'أيوه' : 'لأ')}</td>
-              <td>{(() => {
-                const sub = state?.submissions?.find((s: any) => s.personId === p.id)
-                if (!state) return <span className="small">افتح شهر</span>
-                if (!sub) return <span className="small">لسه ما سجّلش</span>
-                return <span className="row" style={{ gap: 6 }}>
-                  <code dir="ltr">{sub.editCode ?? 'قديم — اعمل جديد'}</code>
-                  {write && <button className="btn small secondary" onClick={() => {
-                    if (confirm(`كود جديد لـ ${p.fullName}؟ الكود القديم هيوقف.`))
-                      act(() => api(`/api/projects/${state.project.id}/edit-code`, { body: { personId: p.id } }))
-                  }}>كود جديد</button>}
-                </span>
-              })()}</td>
-              <td><div className="row">
+        <div className="card-head">
+          <h2>الناس ({people.filter((p) => p.reviewStatus !== 'merged').length})</h2>
+          <button className="btn small secondary" onClick={exportCsv}>
+            <Icon name="download" size={16} /> صدّر القائمة CSV</button>
+        </div>
+        <div className="toolbar">
+          <div className="search">
+            <Icon name="search" size={20} />
+            <input placeholder="دوّر باسم أو رقم…" value={q} aria-label="بحث في الناس"
+              onChange={(e) => setQ(e.target.value)} />
+          </div>
+          <select value={filter} aria-label="فلترة الناس" onChange={(e) => setFilter(e.target.value)}>
+            <option value="all">الكل</option>
+            <option value="listed">في القائمة</option>
+            <option value="pending">مش في القائمة ({pendingCount})</option>
+            <option value="rejected">مرفوض</option>
+            <option value="excluded">مستبعد</option>
+          </select>
+        </div>
+        {visible.map((p) => {
+          const sub = state?.submissions?.find((s: any) => s.personId === p.id)
+          return (
+            <div key={p.id} className="person-row" style={p.excluded ? { opacity: .55 } : {}}>
+              <div className={'avatar' + (p.reviewStatus === 'pending' ? ' unlisted' : '')}>
+                {initials(p.fullName)}</div>
+              <div className="person-main">
+                {editing === p.id
+                  ? <div className="grid2">
+                      <input value={editForm.fullName} aria-label="الاسم"
+                        onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })} />
+                      <input value={editForm.phone} inputMode="tel" aria-label="الموبايل"
+                        onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
+                    </div>
+                  : <><b>{p.fullName}</b>{' '}
+                      {p.reviewStatus === 'pending' && <UnlistedBadge />}
+                      {p.reviewStatus === 'approved' && <span className="badge">اتعتمد من بره القائمة</span>}
+                      {p.reviewStatus === 'rejected' && <span className="badge bad">مرفوض</span>}
+                      {p.protected && <span className="badge grey">محمي</span>}
+                      {p.excluded && p.reviewStatus !== 'rejected' && <span className="badge grey">مستبعد</span>}
+                    </>}
+                <div className="small">
+                  {p.code} · {p.phone ? <span dir="ltr">{p.phone}</span> : 'من غير موبايل'} ·
+                  {!state ? ' افتح شهر عشان تشوف التسجيل'
+                    : sub ? <> سجّل · كود التعديل <code dir="ltr">{sub.editCode ?? 'قديم — اعمل جديد'}</code></>
+                      : ' لسه ما سجّلش'}
+                  {p.mirrorOf && <> · زي {people.find((x) => x.id === p.mirrorOf)?.fullName}</>}
+                </div>
+                {write && editing !== p.id && (
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <label className="check" style={{ padding: 0, margin: 0, minHeight: 40 }}>
+                      <input type="checkbox" checked={!!p.protected}
+                        onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`,
+                          { method: 'PATCH', body: { protected: e.target.checked } }))} /> محمي</label>
+                    <label className="check" style={{ padding: 0, margin: 0, minHeight: 40 }}>
+                      <input type="checkbox" checked={!!p.excluded}
+                        onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`,
+                          { method: 'PATCH', body: { excluded: e.target.checked } }))} /> مستبعد</label>
+                    <select aria-label="زي مين (mirror)" value={p.mirrorOf ?? ''}
+                      style={{ width: 190, minHeight: 46 }}
+                      onChange={(e) => act(() => api(`/api/rooms/${roomId}/people/${p.id}`,
+                        { method: 'PATCH', body: { mirrorOf: e.target.value || null } }))}>
+                      <option value="">مش زي حد</option>
+                      {people.filter((x) => x.id !== p.id && x.reviewStatus !== 'merged')
+                        .map((x) => <option key={x.id} value={x.id}>زي {x.fullName}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+              <div className="person-actions">
+                {write && sub && <button className="btn small secondary" onClick={() => {
+                  if (confirm(`كود جديد لـ ${p.fullName}؟ الكود القديم هيوقف.`))
+                    act(() => api(`/api/projects/${state.project.id}/edit-code`, { body: { personId: p.id } }))
+                }}>كود تعديل جديد</button>}
                 {write && editing !== p.id && <button className="btn small secondary" onClick={() => {
                   setEditing(p.id); setEditForm({ fullName: p.fullName, phone: p.phone ?? '' })
                 }}>عدّل</button>}
@@ -353,9 +533,13 @@ function People({ data, state, roomId, write, owner, act }: any) {
                   if (confirm(`حذف ${p.fullName} نهائيًا من الغرفة؟ رغباته وتعييناته هتتمسح.`))
                     act(() => api(`/api/rooms/${roomId}/people/${p.id}`, { method: 'DELETE' }), 'الشخص اتحذف.')
                 }}>حذف</button>}
-              </div></td>
-            </tr>))}</tbody></table></div>
-        {!filtered.length && <div className="empty"><span className="big">🔍</span>مفيش حد مطابق للبحث ده.</div>}
+              </div>
+            </div>
+          )
+        })}
+        {!filtered.length && <div className="empty">
+          <div className="empty-ic"><Icon name="search" size={32} /></div>
+          <h2>مفيش حد مطابق</h2><p>غيّر البحث أو الفلتر.</p></div>}
         {filtered.length > visible.length &&
           <button className="btn secondary big" onClick={() => setShowAll(true)}>
             ورّيني الكل ({filtered.length})</button>}
@@ -363,7 +547,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
           أرقام الموبايل ما بتطلعش في أي ملف بيتنشر.</p>
       </div>
       {write && <div className="card">
-        <h2>ضيف ناس</h2>
+        <h2>ضيف ناس للقائمة</h2>
         <NamesInput value={names} onChange={setNames} />
         <button className="btn big" style={{ marginTop: 12 }} disabled={!names.length}
           onClick={() => act(async () => {
@@ -376,11 +560,11 @@ function People({ data, state, roomId, write, owner, act }: any) {
         <h2>أدمن الغرفة والمشاهدين</h2>
         <p className="small">{data.admins.map((a: any) => `${a.name} (${a.email}) — ${a.role === 'admin' ? 'أدمن' : 'مشاهد'}`).join(' · ') || 'لسه مفيش حد غيرك.'}
           <br />الشخص يعمل حساب الأول بنفس الإيميل، وبعدين تضيفه هنا. أدمن الغرفة ما يشوفش أي غرفة تانية،
-          وتغيير الإعدادات أو النشر منه محتاج موافقتك.</p>
+          وتغيير الإعدادات أو النشر منه محتاج موافقتك، وما يقدرش يحذف الغرفة.</p>
         <div className="row">
           <input style={{ maxWidth: 280 }} placeholder="إيميل الحساب" inputMode="email" value={adminEmail}
             onChange={(e) => setAdminEmail(e.target.value)} />
-          <select style={{ maxWidth: 160 }} value={adminRole} onChange={(e) => setAdminRole(e.target.value)}>
+          <select style={{ maxWidth: 170 }} value={adminRole} onChange={(e) => setAdminRole(e.target.value)}>
             <option value="admin">أدمن غرفة</option><option value="viewer">مشاهد</option>
           </select>
           <button className="btn" disabled={!adminEmail.trim()}
@@ -391,10 +575,11 @@ function People({ data, state, roomId, write, owner, act }: any) {
   )
 }
 
-
-function Rules({ data, roomId, write, act }: any) {
+function Rules({ data, roomId, write, act, back }: any) {
   const [cfg, setCfg] = useState<RoomConfig>(() => normalizeConfig(data.room.config))
   const [name, setName] = useState(data.room.name)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState('')
   useEffect(() => { setCfg(normalizeConfig(data.room.config)); setName(data.room.name) }, [data.room.config, data.room.name])
   const dirty = JSON.stringify(cfg) !== JSON.stringify(normalizeConfig(data.room.config)) || name !== data.room.name
   return (
@@ -415,17 +600,43 @@ function Rules({ data, roomId, write, act }: any) {
           onClick={() => { setCfg(normalizeConfig(data.room.config)); setName(data.room.name) }}>
           ارجع لآخر نسخة محفوظة</button>}
       </div>}
-      {data.role === 'owner' && <div className="row" style={{ marginTop: 18 }}>
-        <button className="btn secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`, { method: 'PATCH', body: { status: data.room.status === 'archived' ? 'open' : 'archived' } }))}>
-          {data.room.status === 'archived' ? 'رجّع الغرفة من الأرشيف' : 'أرشف الغرفة (التسجيل يقفل وكل حاجة تفضل قابلة للتصدير)'}</button>
-        <button className="btn danger" onClick={() => { if (confirm('حذف الغرفة بكل بياناتها نهائيًا؟')) act(async () => {
-          await api(`/api/rooms/${roomId}`, { method: 'DELETE' }); location.reload()
-        }) }}>احذف الغرفة</button>
+      {data.role === 'owner' && <div className="danger-zone">
+        <h3 style={{ marginTop: 0 }}>منطقة الخطر</h3>
+        <p className="small">الأرشفة بتقفل التسجيل وبتحتفظ بكل حاجة قابلة للتصدير.
+          الحذف نهائي: الناس والشهور والرغبات والروسترات كلها بتتمسح.</p>
+        <div className="row">
+          <button className="btn secondary" onClick={() => act(() => api(`/api/rooms/${roomId}`,
+            { method: 'PATCH', body: { status: data.room.status === 'archived' ? 'open' : 'archived' } }),
+            data.room.status === 'archived' ? 'الغرفة رجعت من الأرشيف.' : 'الغرفة اتأرشفت والتسجيل اتقفل.')}>
+            <Icon name="archive" size={18} />
+            {data.room.status === 'archived' ? 'رجّع الغرفة من الأرشيف' : 'أرشف الغرفة'}</button>
+          <button className="btn danger" onClick={() => { setDeleteOpen(true); setDeleteConfirm('') }}>
+            <Icon name="trash" size={18} /> احذف الغرفة نهائيًا</button>
+        </div>
+        {deleteOpen && <>
+          <div className="scrim" onClick={() => setDeleteOpen(false)} />
+          <div className="modal-card" role="alertdialog" aria-label="تأكيد حذف الغرفة">
+            <h2>حذف غرفة «{data.room.name}» نهائيًا؟</h2>
+            <p className="sub">هيتمسح كل حاجة: الناس، كل الشهور، الرغبات المسجلة،
+              والروسترات المبنية. مفيش رجوع بعد الحذف.</p>
+            <label>اكتب اسم الغرفة للتأكيد: «{data.room.name}»</label>
+            <input value={deleteConfirm} autoFocus placeholder={data.room.name}
+              onChange={(e) => setDeleteConfirm(e.target.value)} />
+            <div className="action-grid">
+              <button className="btn secondary" onClick={() => setDeleteOpen(false)}>إلغاء</button>
+              <button className="btn danger" disabled={deleteConfirm.trim() !== data.room.name}
+                onClick={() => act(async () => {
+                  await api(`/api/rooms/${roomId}`, { method: 'DELETE' })
+                  back()
+                }, 'الغرفة اتحذفت.')}>
+                <Icon name="trash" size={18} /> احذف نهائيًا</button>
+            </div>
+          </div>
+        </>}
       </div>}
     </div>
   )
 }
-
 
 function Grid({ state, cells, onCell, showUnavail }: any) {
   const dim = daysInMonthOf(state.project.month)
@@ -441,7 +652,9 @@ function Grid({ state, cells, onCell, showUnavail }: any) {
         {state.people.filter((p: Person) => !p.excluded).map((p: Person) => {
           const mine = cells.filter((c: any) => c.personId === p.id && c.shift)
           const f = state.fulfilment.find((x: any) => x.personId === p.id)
-          return <tr key={p.id}><td className="name">{p.fullName}{p.protected ? ' 🔒' : ''}</td>
+          return <tr key={p.id}><td className="name">{p.fullName}
+              {p.reviewStatus === 'pending' && <> <UnlistedBadge /></>}
+              {p.protected && <span className="badge grey">محمي</span>}</td>
             {Array.from({ length: dim }, (_, i) => i + 1).map((d) => {
               const c = map.get(`${p.id}|${d}`)
               const pref = prefMap.get(`${p.id}|${d}`)
@@ -477,12 +690,14 @@ function Prefs({ state, write, act }: any) {
       <div className="row" style={{ marginBottom: 10 }}>
         <select style={{ maxWidth: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">الكل</option><option value="submitted">سجّل بس</option>
+          <option value="unlisted">مش في القائمة</option>
           <option value="not">ما سجّلش</option><option value="off">عنده مش متاح</option>
         </select>
       </div>
       <Grid state={{ ...state, people: state.people.filter((p: Person) =>
         filter === 'all' ? true : filter === 'submitted' ? submitted.has(p.id)
-          : filter === 'not' ? !submitted.has(p.id)
+          : filter === 'unlisted' ? p.reviewStatus === 'pending'
+            : filter === 'not' ? !submitted.has(p.id)
             : state.prefs.some((x: PrefCell) => x.personId === p.id && x.unavailable)) }}
         cells={cells} showUnavail
         onCell={write ? async (p: Person, d: number) => {
@@ -501,13 +716,16 @@ function Prefs({ state, write, act }: any) {
 }
 
 function Builder({ state, write, act }: any) {
+  const [includeUnlisted, setIncludeUnlisted] = useState(false)
+  const pending = state.unlistedPending ?? []
   const cov = coverage(state.assignments, state.cfg, state.project.month)
   const ful = state.fulfilment.filter((f: any) => f.pct != null)
   const expected = ful.length ? Math.round(ful.reduce((s: number, f: any) => s + f.matched, 0) /
     Math.max(1, ful.reduce((s: number, f: any) => s + f.requested, 0)) * 100) : null
   async function build(force = false, confirmOpen = false) {
     try {
-      await act(() => api(`/api/projects/${state.project.id}/build`, { body: { force, confirmOpen } }),
+      await act(() => api(`/api/projects/${state.project.id}/build`,
+        { body: { force, confirmOpen, includeUnlisted } }),
         'اتّبنى الروستر. راجع المخالفات والتغطية تحت.')
     } catch (e: any) {
       if (e.data?.error === 'intake_open' && confirm(e.message + '\n\nابني على اللي موجود؟')) build(force, true)
@@ -528,6 +746,17 @@ function Builder({ state, write, act }: any) {
         {expected != null && <> · نسبة تحقيق متوقعة {expected}%</>} · الخلية بإطار أحمر = اتغيّرت عن الرغبة.
         دوس على خلية لتغييرها يدويًا (القواعد الصلبة بتتراجع مع كل تعديل وبيتسجل في السجل).</p>
       <div className={'msg ' + (state.feasibility.ok ? 'ok' : 'err')}>{state.feasibility.lines.join('\n')}</div>
+      {pending.length > 0 && (
+        <div className="review-panel" style={{ marginBottom: 16 }}>
+          <b>{pending.length} سجّل من بره القائمة</b>
+          <span className="small"> — {pending.map((u: any) => u.name).join('، ')}.
+            الافتراضي: <b>مش هيخشوا البناء</b> لحد ما تعتمدهم من فوق أو من تبويب الناس.</span>
+          <label className="check" style={{ marginBottom: 0 }}>
+            <input type="checkbox" checked={includeUnlisted}
+              onChange={(e) => setIncludeUnlisted(e.target.checked)} />
+            ضمّنهم في البناء ده رغم إنهم لسه مش معتمدين (هيبانوا مميّزين في الجدول)</label>
+        </div>
+      )}
       {(state.cfg.shiftTypes as Shift[]).map((s) => (
         <div key={s}><h3>تغطية {shiftName(state.cfg, s)}</h3><div className="covbar">
           {cov.filter((c) => c.shift === s).map((c) => (
@@ -629,7 +858,7 @@ function Exports({ state, write, owner, act }: any) {
         <h3>استيراد ملف راجع من Excel</h3>
         <label className="file-btn">
           <input type="file" accept=".xlsx" hidden onChange={(e) => e.target.files?.[0] && importFile(e.target.files[0])} />
-          📁 اختار ملف xlsx الراجع من Excel
+          اختار ملف xlsx الراجع من Excel
         </label>
         {violations.length > 0 && <>
           <div className="msg err">{violations.length} مخالفة في الملف. مفيش حاجة اتحفظت.</div>
@@ -677,7 +906,8 @@ function Messages({ state }: any) {
           <textarea className="msgtext" readOnly value={m.message} />
         </div>
       ))}
-      {!msgs.length && <div className="empty"><span className="big">💬</span>لسه مفيش روستر مبني — ابنيه الأول وهتلاقي رسالة جاهزة لكل شخص.</div>}
+      {!msgs.length && <div className="empty"><div className="empty-ic"><Icon name="message" size={32} /></div>
+          <h2>لسه مفيش رسايل</h2><p>ابني الروستر الأول وهتلاقي رسالة جاهزة لكل شخص.</p></div>}
       {!showAll && msgs.length > 20 && !q &&
         <button className="btn secondary big" style={{ marginTop: 14 }} onClick={() => setShowAll(true)}>
           ورّيني كل الرسايل ({msgs.length})</button>}

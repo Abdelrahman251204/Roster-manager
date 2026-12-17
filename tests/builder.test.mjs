@@ -13,7 +13,7 @@ function lcg(seed) {
 }
 
 const MONTH = '2027-01' // 31 days
-const cfg = defaultConfig() // L10 N4, daily L 14-17, N 5-7
+const cfg = defaultConfig() // standard M4 08-14 + L10 08-17 + N4 20-08, daily M5-7 L14-17 N5-7
 
 function makePeople(n) {
   return Array.from({ length: n }, (_, i) => ({
@@ -23,8 +23,8 @@ function makePeople(n) {
   }))
 }
 
-// Valid preferences near quota: 4 nights + 10 longs, respecting
-// night-closes-next-day and max 4 shifts in any 7 days, plus 2
+// Valid preferences near quota: 4 mornings + 10 longs + 4 nights, respecting
+// night-closes-next-day and max 5 shifts in any 7 days, plus 2
 // can't-attend days. Retries with fresh shuffles until a full set fits.
 function makePrefs(personId, rand) {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -41,7 +41,7 @@ function makePrefs(personId, rand) {
       for (let start = Math.max(1, day - 6); start <= Math.min(day, 25); start++) {
         let n = 1
         for (let d = start; d < start + 7; d++) if (picked.has(d)) n++
-        if (n > 4) return false
+        if (n > 5) return false
       }
       return true
     }
@@ -53,9 +53,14 @@ function makePrefs(personId, rand) {
       if ([...picked.values()].filter((s) => s === 'L').length >= 10) break
       if (fits(day, 'L')) picked.set(day, 'L')
     }
+    for (const day of days) {
+      if ([...picked.values()].filter((s) => s === 'M').length >= 4) break
+      if (fits(day, 'M')) picked.set(day, 'M')
+    }
     const nights = [...picked.values()].filter((s) => s === 'N').length
     const longs = [...picked.values()].filter((s) => s === 'L').length
-    if (nights !== 4 || longs !== 10) continue
+    const mornings = [...picked.values()].filter((s) => s === 'M').length
+    if (nights !== 4 || longs !== 10 || mornings !== 4) continue
     const cells = [...picked.entries()].map(([day, shift]) => ({ personId, day, shift }))
     const free = days.filter((d) => !picked.has(d))
     for (const day of free.slice(0, 2)) cells.push({ personId, day, unavailable: true })
@@ -86,6 +91,7 @@ function assertValidRoster(result, people, label) {
     `${label}: blocking violations ${JSON.stringify(blocks.slice(0, 5))}`)
   for (const person of people) {
     const mine = result.assignments.filter((a) => a.personId === person.id)
+    assert.equal(mine.filter((a) => a.shift === 'M').length, 4, `${label}: ${person.code} M quota`)
     assert.equal(mine.filter((a) => a.shift === 'L').length, 10, `${label}: ${person.code} L quota`)
     assert.equal(mine.filter((a) => a.shift === 'N').length, 4, `${label}: ${person.code} N quota`)
   }
@@ -101,7 +107,7 @@ const t0 = Date.now()
 const result = buildRoster(input)
 const elapsed = Date.now() - t0
 assertValidRoster(result, input.people, 'acceptance')
-assert.equal(result.assignments.length, 46 * 14)
+assert.equal(result.assignments.length, 46 * 18)
 // Can't-attend days never assigned (R-28).
 const unavailable = new Set(input.prefs.filter((p) => p.unavailable).map((p) => `${p.personId}|${p.day}`))
 for (const a of result.assignments) {
@@ -124,7 +130,7 @@ const zero = buildRoster({
   submittedAt: new Map(), cfg, month: MONTH,
 })
 assertValidRoster(zero, makePeople(46), 'zero-preference')
-assert.equal(zero.assignments.length, 46 * 14)
+assert.equal(zero.assignments.length, 46 * 18)
 console.log('zero-preference: built full roster with no submissions')
 
 // --- Impossible config: 46x10=460 Longs < 15x31=465 minimum (R-29/T-08) ---
@@ -190,14 +196,16 @@ const withDepts = assignDepartments(fourteen, rotationCfg)
 const deptCounts = {}
 for (const a of withDepts) deptCounts[a.department] = (deptCounts[a.department] ?? 0) + 1
 assert.deepEqual(deptCounts, { 'باطنة خاصة': 4, 'باطنة عامة': 5, CCU: 5 })
-// Every person in a full build gets exact department quotas too.
+// Full build is 18 shifts/person now (M4+L10+N4); rotation 4/5/5 scales
+// proportionally to 18 -> every person gets all 18 department-assigned.
 const fullDepts = assignDepartments(result.assignments, rotationCfg)
 for (const person of input.people) {
   const counts = {}
   for (const a of fullDepts.filter((x) => x.personId === person.id)) {
     counts[a.department] = (counts[a.department] ?? 0) + 1
   }
-  assert.deepEqual(counts, { 'باطنة خاصة': 4, 'باطنة عامة': 5, CCU: 5 }, person.code)
+  assert.equal(Object.values(counts).reduce((s, n) => s + n, 0), 18, person.code)
+  assert.ok(counts['باطنة خاصة'] >= 4 && counts['باطنة عامة'] >= 5 && counts.CCU >= 5, person.code)
 }
 // No rotation -> unchanged.
 assert.equal(assignDepartments(fourteen, cfg), fourteen)

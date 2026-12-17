@@ -5,6 +5,13 @@
 import { useMemo, useState } from 'react'
 import { normalizeConfig, validateConfig, WEEKDAYS_AR, SHIFT_COLORS } from './domain.ts'
 import type { RoomConfig, ShiftDef } from './domain.ts'
+import { Icon } from './icons.tsx'
+
+const STANDARD_SHIFTS: ShiftDef[] = [
+  { code: 'M', name: 'مورنينج', start: '08:00', end: '14:00', quota: 4, min: 5, max: 7, color: '#d97706', restAfter: false },
+  { code: 'L', name: 'لونج', start: '08:00', end: '17:00', quota: 10, min: 14, max: 17, color: '#2563eb', restAfter: false },
+  { code: 'N', name: 'نايت', start: '20:00', end: '08:00', quota: 4, min: 5, max: 7, color: '#7c3aed', restAfter: true },
+]
 
 export const RULE_CATALOG: Array<[string, string]> = [
   ['R-01', 'مينفعش نفس الشيفت اللي بيقفل اليوم اللي بعده مرتين ورا بعض'],
@@ -45,18 +52,28 @@ export function ConfigEditor({ cfg, onChange, compact }: {
       <div className="cfg-head">
         <h3>الشيفتات ({cfg.shifts.length})</h3>
         <button type="button" className="btn small secondary" onClick={addShift} disabled={cfg.shifts.length >= 8}>
-          + ضيف شيفت</button>
+          <Icon name="plus" size={16} /> ضيف شيفت</button>
       </div>
-      <p className="small">كل شيفت ليه اسم وكود ومواعيد وحصة لكل شخص وتغطية يومية ولون.
-        «بيقفل اليوم اللي بعده» زي النايت: اللي ياخده لازم يريّح تاني يوم.</p>
+      <p className="small">المعتاد: مورنينج 08:00–14:00، لونج 08:00–17:00، نايت 20:00–08:00 تاني يوم —
+        وكل حاجة قابلة للتعديل. «بيقفل اليوم اللي بعده» زي النايت: اللي ياخده لازم يريّح تاني يوم.</p>
+      {STANDARD_SHIFTS.filter((s) => !cfg.shifts.some((x) => x.code === s.code)).length > 0 && (
+        <div className="row" style={{ marginBottom: 12 }}>
+          {STANDARD_SHIFTS.filter((s) => !cfg.shifts.some((x) => x.code === s.code)).map((s) => (
+            <button key={s.code} type="button" className="btn small secondary"
+              onClick={() => { set({ shifts: [...cfg.shifts, { ...s }] }); setOpenShift(s.code) }}>
+              <Icon name="plus" size={16} /> ضيف {s.name} ({s.start}–{s.end}{s.end <= s.start ? ' تاني يوم' : ''})
+            </button>
+          ))}
+        </div>
+      )}
       {cfg.shifts.map((s, i) => (
         <div key={i} className="shift-card" style={{ borderInlineStartColor: s.color }}>
           <button type="button" className="shift-head" onClick={() => setOpenShift(openShift === s.code ? null : s.code)}>
             <span className="shift-dot" style={{ background: s.color }} />
             <b>{s.name}</b> <span className="badge">{s.code}</span>
-            <span className="small">{s.start}–{s.end} · حصة {s.quota} · تغطية {s.min}–{s.max}
+            <span className="small">{s.start}–{s.end}{s.end <= s.start ? ' تاني يوم' : ''} · حصة {s.quota} · تغطية {s.min}–{s.max}
               {s.restAfter ? ' · بيقفل اللي بعده' : ''}</span>
-            <span className="chev">{openShift === s.code ? '▾' : '◂'}</span>
+            <span className="chev"><Icon name="chevDown" size={18} /></span>
           </button>
           {openShift === s.code && (
             <div className="shift-body">
@@ -287,7 +304,7 @@ export function NamesInput({ value, onChange }: {
               if (t.trim().startsWith('[')) { setJsonText(t); e.target.dispatchEvent(new Event('change')) }
               else { setMode('paste'); setText(t); onChange(parseLines(t)) }
             }} />
-          📁 اختار ملف أسماء (JSON أو نص)
+          <Icon name="download" size={17} /> اختار ملف أسماء (JSON أو نص)
         </label>
       </>}
       {err && <div className="msg warn">{err}</div>}

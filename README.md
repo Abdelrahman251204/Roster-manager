@@ -6,8 +6,25 @@ Live: https://roster-manager.icura-ecg.workers.dev/
 (`icura-ecg` is the Cloudflare account subdomain, not the Icura project.)
 
 ## How it works
+- **Standard shift types (2026-12-17)**: Morning 08:00–14:00, Long
+  08:00–17:00, Night 20:00–08:00 next day (rest-after) are the default
+  catalogue everywhere (intake legend/day sheet, builder, XLSX, messages,
+  PDFs, analytics), still fully customisable. Room creation is a short
+  **wizard** (name → people optional → Morning/Long/Night counts + total →
+  coverage derived from people × quota ÷ days → share link), with advanced
+  settings available afterwards. Design system + research brief:
+  `docs/DESIGN.md` (Material 3 / Apple HIG structure, 5-destination phone
+  bottom nav + More sheet, SVG icons, graded dark surfaces).
+- **Unlisted registration**: a person whose name is not in the owner's list
+  can still register from the share link («اسمي مش موجود»), with a
+  similar-name duplicate guard. They are flagged «مش في القائمة» to
+  themselves and to owner/admin; owner can approve into the list, merge
+  into an existing person (preferences + R-18 rank move), or reject — all
+  audited. Pending unlisted people are **excluded from the builder by
+  default**; including them requires an explicit toggle in the builder.
 - **Owner** signs up first (first account = owner), creates rooms and opens a
-  month. **Room settings are fully custom** (2026-12-17): presets (maternity
+  month. Dashboard has room search/sort, per-room stats, duplicate room,
+  and owner-only delete (type-the-name confirmation; archive kept). **Room settings are fully custom** (2026-12-17): presets (maternity
   kiosk / plain / blank / copy another room) are only starting points — shift
   types can be added/removed/renamed with own code, hours, per-person quota,
   daily coverage (incl. per-weekday), colour and "closes next day" flag;

@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS people (
   mirror_of TEXT REFERENCES people(id),
   mirror_tolerance INTEGER NOT NULL DEFAULT 2,
   excluded INTEGER NOT NULL DEFAULT 0,
+  listed INTEGER NOT NULL DEFAULT 1,         -- 0 = self-registered, not on owner's list
+  review_status TEXT NOT NULL DEFAULT 'listed', -- listed|pending|approved|rejected|merged
+  source TEXT NOT NULL DEFAULT 'owner',      -- owner|self
+  merged_into TEXT,
   created_at TEXT NOT NULL,
   UNIQUE (room_id, code)
 );
