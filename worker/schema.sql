@@ -168,6 +168,22 @@ CREATE TABLE IF NOT EXISTS app_assets (
   chunk TEXT NOT NULL
 );
 
+-- Atomic deploy staging (2026-12-18): new HTML is staged under a content
+-- version key and only served after app_pointer flips to it. Legacy
+-- app_assets above is retained as the pre-pointer fallback/rollback.
+CREATE TABLE IF NOT EXISTS app_assets_v (
+  version TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  chunk TEXT NOT NULL,
+  PRIMARY KEY (version, idx)
+);
+CREATE TABLE IF NOT EXISTS app_pointer (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  version TEXT NOT NULL,
+  prev_version TEXT,
+  updated_at TEXT NOT NULL
+);
+
 -- Hot-path indexes (2026-12-17 scale pass; additive, safe on live data)
 CREATE INDEX IF NOT EXISTS idx_projects_room ON projects(room_id, month DESC);
 CREATE INDEX IF NOT EXISTS idx_submissions_project ON submissions(project_id);

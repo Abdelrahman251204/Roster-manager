@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react'
 import { normalizeConfig, validateConfig, WEEKDAYS_AR, SHIFT_COLORS } from './domain.ts'
 import type { RoomConfig, ShiftDef } from './domain.ts'
 import { Icon } from './icons.tsx'
+import { parseJsonNames, parseNameLines } from './names.ts'
 
 const STANDARD_SHIFTS: ShiftDef[] = [
   { code: 'M', name: 'مورنينج', start: '08:00', end: '14:00', quota: 4, min: 5, max: 7, color: '#d97706', restAfter: false },
@@ -250,11 +251,19 @@ export function NamesInput({ value, onChange }: {
   const [jsonText, setJsonText] = useState('')
   const [err, setErr] = useState('')
 
-  const parseLines = (s: string) => s.split(/\r?\n/).map((line) => {
-    const t = line.trim(); if (!t) return null
-    const m = t.match(/^(.*?)\s*[,|\t-]\s*(01\d{9})\s*$/) ?? t.match(/^(.*?)\s+(01\d{9})\s*$/)
-    return m ? { name: m[1].trim(), phone: m[2] } : { name: t }
-  }).filter(Boolean) as Array<{ name: string; phone?: string }>
+  const parseLines = parseNameLines
+
+  // Single JSON entry path for typing AND file upload. The file handler
+  // calls this directly; dispatching a DOM change event never reaches
+  // React's onChange, which silently dropped uploaded names before.
+  const applyJson = (t: string, fromFile = false) => {
+    setJsonText(t)
+    const { names, error } = parseJsonNames(t)
+    onChange(names)
+    setErr(error === 'invalid'
+      ? (fromFile ? 'الملف مش JSON صالح — اتأكد من صيغته وجرّب تاني.' : 'JSON مش صالح لسه… كمّل كتابته.')
+      : error === 'no-names' ? 'الـ JSON ما طلّعش أسماء.' : '')
+  }
 
   return (
     <div className="names-input">
@@ -284,25 +293,16 @@ export function NamesInput({ value, onChange }: {
         <label>JSON: مصفوفة أسماء أو كائنات name/phone</label>
         <textarea rows={5} dir="ltr" style={{ textAlign: 'left' }} value={jsonText}
           placeholder='[{"name":"عبدالله محمد عبدالله","phone":"01000000000"}]'
-          onChange={(e) => {
-            setJsonText(e.target.value); setErr('')
-            if (!e.target.value.trim()) { onChange([]); return }
-            try {
-              const parsed = JSON.parse(e.target.value)
-              const arr = (Array.isArray(parsed) ? parsed : []).map((x: any) =>
-                typeof x === 'string' ? { name: x } : { name: String(x?.name ?? x?.fullName ?? ''), phone: x?.phone })
-                .filter((x: any) => x.name.trim())
-              onChange(arr)
-              if (!arr.length) setErr('الـ JSON ما طلّعش أسماء.')
-            } catch { setErr('JSON مش صالح لسه… كمّل كتابته.') }
-          }} />
+          onChange={(e) => applyJson(e.target.value)} />
         <label className="file-btn">
           <input type="file" accept=".json,.txt,application/json,text/plain" hidden
             onChange={async (e) => {
-              const f = e.target.files?.[0]; if (!f) return
+              const f = e.target.files?.[0]
+              e.target.value = '' // allow re-uploading the same file
+              if (!f) return
               const t = await f.text()
-              if (t.trim().startsWith('[')) { setJsonText(t); e.target.dispatchEvent(new Event('change')) }
-              else { setMode('paste'); setText(t); onChange(parseLines(t)) }
+              if (t.trim().startsWith('[')) applyJson(t, true)
+              else { setMode('paste'); setText(t); setErr(''); onChange(parseLines(t)) }
             }} />
           <Icon name="download" size={17} /> اختار ملف أسماء (JSON أو نص)
         </label>

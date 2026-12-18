@@ -1765,19 +1765,34 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
 }
 
 let htmlCache: string | null = null
+let htmlCacheVersion: string | null = null
 async function appHtml(env: Env) {
-  if (htmlCache) return htmlCache
-  // Deploy stores the gzipped single-file frontend in D1 app_assets chunks
-  // (the bundle + HTML together exceed the deploy CLI argument limit).
+  // Atomic deploy: frontend HTML is staged in D1 under a content version
+  // (app_assets_v) and served only once app_pointer flips to that version,
+  // after the new Worker upload is verified. A failed/timed-out deploy
+  // therefore leaves the previous version serving. Legacy app_assets is
+  // the fallback until the first pointer flip (and rollback thereafter).
   let b64 = '__HTML_GZ_B64__'
+  let version = 'inline'
   if (!b64) {
     await migrate(env)
-    const rows = await all(env, 'SELECT chunk FROM app_assets ORDER BY idx')
+    const ptr = await one(env, 'SELECT version FROM app_pointer WHERE id = 1').catch(() => null)
+    version = ptr?.version ?? 'legacy'
+    if (htmlCache && htmlCacheVersion === version) return htmlCache
+    let rows: any[] = []
+    if (ptr?.version)
+      rows = await all(env, 'SELECT chunk FROM app_assets_v WHERE version = ? ORDER BY idx', ptr.version)
+    if (!rows.length) {
+      version = 'legacy'
+      if (htmlCache && htmlCacheVersion === version) return htmlCache
+      rows = await all(env, 'SELECT chunk FROM app_assets ORDER BY idx')
+    }
     b64 = rows.map((r: any) => r.chunk).join('')
-  }
+  } else if (htmlCache) return htmlCache
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
   htmlCache = await new Response(stream).text()
+  htmlCacheVersion = version
   return htmlCache
 }
 

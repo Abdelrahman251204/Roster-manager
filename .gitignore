@@ -9,3 +9,5 @@ dist/
 dist-single.html
 dist-worker.js
 seeds/*.local.json
+
+__pycache__/
