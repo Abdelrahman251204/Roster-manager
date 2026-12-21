@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
-    "test": "python3 tests/test_deploy_atomic.py && node tests/names.test.mjs && node tests/people-codes.test.mjs && node tests/rules.test.mjs && node tests/domain.test.mjs && node tests/builder.test.mjs && node tests/artefacts.test.mjs && node tests/custom.test.mjs && node tests/round3.test.mjs && node tests/seeds.test.mjs && node tests/round4-backend.test.mjs && node tests/doctor-xlsx.test.mjs && node tests/filler.test.mjs",
+    "test": "python3 tests/test_deploy_atomic.py && node tests/names.test.mjs && node tests/people-codes.test.mjs && node tests/rules.test.mjs && node tests/domain.test.mjs && node tests/builder.test.mjs && node tests/artefacts.test.mjs && node tests/custom.test.mjs && node tests/round3.test.mjs && node tests/seeds.test.mjs && node tests/round4-backend.test.mjs && node tests/doctor-xlsx.test.mjs && node tests/filler.test.mjs && node tests/build-cpu.test.mjs",
     "load-test": "node scripts/load-test.mjs"
   },
   "dependencies": {

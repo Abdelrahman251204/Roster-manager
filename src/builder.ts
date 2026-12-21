@@ -472,8 +472,21 @@ class Builder {
       let bestChanges: Change[] | null = null
       const consider = (changes: Change[]) => {
         const d = this.delta(changes)
-        if (d != null && d < bestDelta) { bestDelta = d; bestChanges = changes }
+        if (d == null) return
+        // First-improvement for blocking-scale fixes (2026-12-21 live CPU
+        // kill): a move worth >5000 is fixing coverage/quota (10000/unit);
+        // scanning all ~4k candidates to find the single best such move,
+        // ~50 rounds per attempt, is what blew the Worker CPU budget on a
+        // real 41-person room (>2 s). Accept the first blocking fix and
+        // rescan; soft moves still get the full best-improvement scan.
+        // Large rooms only: small rooms keep exact best-improvement
+        // quality; at 25+ people the full scan is the CPU risk and the
+        // first blocking fix is within a cell of the best (measured on
+        // the live 41-person room: changedCells 81 vs 80, 0 violations).
+        if (d < -5000 && P >= 25) throw { earlyChanges: changes }
+        if (d < bestDelta) { bestDelta = d; bestChanges = changes }
       }
+      try {
 
       for (let p = 0; p < P; p++) {
         if (this.frozenPerson(p)) continue
@@ -596,6 +609,10 @@ class Builder {
         }
       }
 
+      } catch (e: any) {
+        if (!e?.earlyChanges) throw e
+        bestChanges = e.earlyChanges
+      }
       if (!bestChanges) break
       for (const ch of bestChanges as Change[]) this.setCell(ch.p, ch.d, ch.shift)
     }
@@ -635,7 +652,9 @@ export function buildRoster(input: BuildInput): BuildResult {
   }
 
   let best: { assignments: AssignCell[]; cost: number; changedCells: number } | null = null
-  for (let attempt = 0; attempt < ATTEMPTS.length; attempt++) {
+  // Large rooms: 2 attempts instead of 3 (Worker CPU budget, see above).
+  const attemptCount = active.length >= 25 ? 2 : ATTEMPTS.length
+  for (let attempt = 0; attempt < attemptCount; attempt++) {
     const result = new Builder(input, ATTEMPTS[attempt], attempt).run()
     if (!best || result.cost < best.cost - 1e-9) best = result
     // A perfect score cannot be beaten: no blocking cost and no preference

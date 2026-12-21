@@ -61,6 +61,17 @@ async function hashPassword(password: string, salt: string) {
 let migrated = false
 async function migrate(env: Env) {
   if (migrated) return
+  // Fast path (2026-12-21): a cold isolate used to replay ~34 DDL
+  // statements + ALTERs before answering anything, which could push a
+  // plain integrity check over the Worker CPU/subrequest budget and
+  // surface as «حصلت مشكلة». One probe: if the newest additive columns
+  // already exist, the schema is current.
+  try {
+    const row = await one(env,
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='people'")
+    if (row?.sql?.includes('filler') && row.sql.includes('invite_token')
+      && row.sql.includes('exclude_reason')) { migrated = true; return }
+  } catch { /* fall through to full migrate */ }
   const stmts = schemaSql.split(/;\s*\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('--') || s.includes('CREATE'))
   for (const s of stmts) {
     const clean = s.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').trim()
