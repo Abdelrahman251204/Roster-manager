@@ -1058,16 +1058,42 @@ function parseNames(input: unknown): Array<{ name: string; phone?: string }> {
   }
   return out.filter((x) => x.name)
 }
+// Person-code allocation (2026-12-21 live bug): codes must come from the
+// MAX existing numeric suffix for the prefix, never from the row count —
+// after a deletion (or with unlisted U- rows mixed in) count+1 reissues a
+// code that already exists and the UNIQUE(room_id, code) constraint kills
+// the insert. On a UNIQUE collision (concurrent inserts racing for the
+// same next code) re-read and retry with the next free code, bounded.
+function isPeopleCodeUniqueError(e: any): boolean {
+  const m = String(e?.message ?? e ?? '')
+  return /UNIQUE/i.test(m) && /people/i.test(m)
+}
+async function insertPersonWithCode(env: Env, roomId: string, prefix: 'P' | 'U',
+  insert: (id: string, code: string) => Promise<unknown>): Promise<{ id: string; code: string }> {
+  const re = new RegExp('^' + prefix + '-(\\d+)$')
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const rows = await all(env, 'SELECT code FROM people WHERE room_id=?', roomId)
+    let max = 0
+    for (const r of rows) { const m = re.exec(String(r.code ?? '')); if (m) max = Math.max(max, parseInt(m[1], 10)) }
+    const id = uid()
+    const code = prefix + '-' + String(max + 1 + attempt).padStart(3, '0')
+    try { await insert(id, code); return { id, code } }
+    catch (e: any) { if (!isPeopleCodeUniqueError(e)) throw e }
+  }
+  throw new Error('people code allocation exhausted for room ' + roomId)
+}
 async function insertPeople(env: Env, roomId: string, names: Array<{ name: string; phone?: string }>) {
   const existing = await all(env, 'SELECT full_name, code FROM people WHERE room_id=?', roomId)
   const seen = new Set(existing.map((p: any) => normalizeName(p.full_name)))
-  let n = existing.length, added = 0
+  let added = 0
   for (const { name, phone } of names) {
     if (seen.has(normalizeName(name))) continue
-    seen.add(normalizeName(name)); n++; added++
-    await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
-      VALUES (?,?,?,?,?,1,'listed','owner',?)`,
-      uid(), roomId, 'P-' + String(n).padStart(3, '0'), name, phone ?? null, now())
+    seen.add(normalizeName(name))
+    await insertPersonWithCode(env, roomId, 'P', (id, code) =>
+      run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
+        VALUES (?,?,?,?,?,1,'listed','owner',?)`,
+        id, roomId, code, name, phone ?? null, now()))
+    added++
   }
   return added
 }
@@ -1634,13 +1660,12 @@ async function handlePublic(req: Request, env: Env, seg: string[], body: any): P
       const similar = similarNames(typed, listedPeople)
       if (similar.length && !body.confirmUnlisted)
         return { similar: similar.map((p: Person) => ({ id: p.id, name: p.fullName })) }
-      const count = (await one(env, 'SELECT COUNT(*) n FROM people WHERE room_id=?', room.id)).n as number
-      const id = uid()
-      await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
-        VALUES (?,?,?,?,?,0,'pending','self',?)`,
-        id, room.id, 'U-' + String(count + 1).padStart(3, '0'), typed, body.phone ?? null, now())
+      const { id, code: uCode } = await insertPersonWithCode(env, room.id, 'U', (pid, code) =>
+        run(env, `INSERT INTO people (id,room_id,code,full_name,phone,listed,review_status,source,created_at)
+          VALUES (?,?,?,?,?,0,'pending','self',?)`,
+          pid, room.id, code, typed, body.phone ?? null, now()))
       await audit(env, room.id, project.id, typed, 'unlisted.register', typed)
-      person = { id, code: 'U-' + String(count + 1).padStart(3, '0'), fullName: typed,
+      person = { id, code: uCode, fullName: typed,
         phone: body.phone ?? null, listed: false, reviewStatus: 'pending', source: 'self' }
       people.push(person)
     }
@@ -1801,7 +1826,12 @@ export default {
     const url = new URL(req.url)
     if (url.pathname.startsWith('/api/')) {
       try { return await handleApi(req, env, url) }
-      catch (e: any) { return err('server', 'حصلت مشكلة في السيرفر: ' + (e?.message ?? e), 500) }
+      catch (e: any) {
+        // Never surface raw DB/driver errors to users (2026-12-21: a raw
+        // D1 UNIQUE message reached students). Detail goes to server logs.
+        console.error('api error', url.pathname, e?.stack ?? e?.message ?? e)
+        return err('server', 'حصلت مشكلة في السيرفر. جرّب تاني، ولو استمرت كلّم أدمن الغرفة.', 500)
+      }
     }
     return new Response(await appHtml(env), { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60, stale-while-revalidate=300' } })
   },
