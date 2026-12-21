@@ -174,16 +174,16 @@ const exp1 = await call(csvPath, { method: 'GET', token: tok })
 assert.equal(exp1.status, 200)
 assert.ok(exp1.headers.get('content-type').includes('text/csv; charset=utf-8'))
 assert.ok(exp1.text.startsWith('\uFEFF#'), 'BOM + instruction comments')
-assert.ok(exp1.text.includes('student_code,student_name,listed,excluded,pinned,custom_quotas,submitted_at,day_01'))
+assert.ok(exp1.text.includes('student_code,student_name,listed,excluded,pinned,filler,custom_quotas,submitted_at,day_01'))
 assert.ok(exp1.text.includes('day_31'))
 const editCsv = (csv, code, day, value) => csv.split('\r\n').map((line) => {
   if (!line.startsWith(code + ',')) return line
   const cells = line.split(',')
-  cells[7 + day - 1] = value
+  cells[8 + day - 1] = value
   return cells.join(',')
 }).join('\r\n')
 const rowOf = (csv, code) => csv.split('\r\n').find((l) => l.startsWith(code + ',')).split(',')
-assert.equal(rowOf(exp1.text, p1.code)[5], 'L=14;M=0;N=0', 'custom_quotas column')
+assert.equal(rowOf(exp1.text, p1.code)[6], 'L=14;M=0;N=0', 'custom_quotas column')
 assert.equal(rowOf(exp1.text, p3.code)[4], '1', 'pinned column')
 const edited = editCsv(exp1.text, p4.code, 2, 'L')
 const dry = await call(`/api/rooms/${roomId}/projects/${projectId}/preferences/import`,
@@ -198,14 +198,14 @@ const applied = await call(`/api/rooms/${roomId}/projects/${projectId}/preferenc
 assert.deepEqual([applied.data.ok, applied.data.applied], [true, true])
 assert.equal(applied.data.createdEditCodes.length, 1, 'submission created with edit code')
 const exp2 = await call(csvPath, { method: 'GET', token: tok })
-assert.equal(rowOf(exp2.text, p4.code)[7 + 1], 'L', 're-export matches applied import')
-const submittedAt1 = rowOf(exp2.text, p4.code)[6]
+assert.equal(rowOf(exp2.text, p4.code)[8 + 1], 'L', 're-export matches applied import')
+const submittedAt1 = rowOf(exp2.text, p4.code)[7]
 assert.ok(submittedAt1)
 const edited2 = editCsv(exp2.text, p4.code, 4, 'L')
 await call(`/api/rooms/${roomId}/projects/${projectId}/preferences/import`,
   { token: tok, body: { csv: edited2, dryRun: false } })
 const exp3 = await call(csvPath, { method: 'GET', token: tok })
-assert.equal(rowOf(exp3.text, p4.code)[6], submittedAt1, 'submitted_at preserved on CSV re-import')
+assert.equal(rowOf(exp3.text, p4.code)[7], submittedAt1, 'submitted_at preserved on CSV re-import')
 
 // import errors apply nothing: bad value + unknown code + pinned change
 const badCsv = editCsv(editCsv(exp3.text, p5.code, 1, 'X'), p6.code, 1, 'L')

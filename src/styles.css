@@ -428,6 +428,8 @@ details.help li{line-height:1.95}
 /* round 4: pin / custom rules / invite / CSV diff / integrity */
 .badge.pin{background:color-mix(in srgb,#7c3aed 14%,var(--card));color:#7c3aed;border:1px solid color-mix(in srgb,#7c3aed 45%,transparent)}
 [data-theme="dark"] .badge.pin{color:#c4b5fd}
+.badge.filler{background:color-mix(in srgb,#0b6e4f 12%,var(--card));color:#0b6e4f;border:1px solid color-mix(in srgb,#0b6e4f 40%,transparent)}
+[data-theme="dark"] .badge.filler{color:#6ee7b7}
 .badge.custom{background:color-mix(in srgb,#2563eb 12%,var(--card));color:#2563eb;border:1px solid color-mix(in srgb,#2563eb 40%,transparent)}
 [data-theme="dark"] .badge.custom{color:#93c5fd}
 .custom-summary{display:flex;align-items:center;gap:6px;margin-top:2px}

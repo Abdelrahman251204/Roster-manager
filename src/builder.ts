@@ -288,7 +288,9 @@ class Builder {
     //    submitters are the ones the fill has to move.
     const cells: Array<{ p: number; d: number; s: Shift }> = []
     this.people.forEach((person, p) => {
-      if (this.frozenPerson(p) || !this.submitted[p]) return
+      // Filler («سدّ عجز»): preferences are never seeded — they are placed
+      // last, into coverage deficits (see fill()). Can't-attend still binds.
+      if (this.frozenPerson(p) || person.filler || !this.submitted[p]) return
       for (let d = 0; d < this.dim; d++) {
         const s = this.prefAt[p][d]
         if (s) cells.push({ p, d, s })
@@ -322,7 +324,8 @@ class Builder {
     if (feasibleDays <= remaining) score += 5000
     // Preferences: an unseeded preference that fits now is kept; assigning a
     // submitter a day they did not pick costs, a non-submitter is free.
-    if (this.prefAt[p][d] === s) score += 600
+    if (this.people[p].filler) { /* سدّ عجز: preference match is worth nothing */ }
+    else if (this.prefAt[p][d] === s) score += 600
     else if (this.submitted[p]) score -= 25
     // Mirror: matching the partner's day+shift is worth a lot, differing a bit.
     for (const pi of this.pairsByPerson[p]) {
@@ -346,6 +349,14 @@ class Builder {
   }
 
   private fill() {
+    // Two passes: everyone else first (exactly as before), then filler
+    // people into whatever coverage deficit remains. With nobody flagged
+    // filler the first pass is byte-identical to the old single pass.
+    this.fillPass(false)
+    this.fillPass(true)
+  }
+
+  private fillPass(fillerPass: boolean) {
     const order = [...this.shifts].sort((a, b) => {
       if (this.params.nightFirst && this.restAfter.has(a) !== this.restAfter.has(b)) return this.restAfter.has(a) ? -1 : 1
       return (this.quota[this.shiftIdx.get(b)!] - this.quota[this.shiftIdx.get(a)!])
@@ -358,6 +369,7 @@ class Builder {
         // urgency in the score, the list drives the candidate scan.
         const feasible = this.people.map((person, p) => {
           const days: number[] = []
+          if (!!person.filler !== fillerPass) return days
           if (this.frozenPerson(p) || this.counts[p][si] >= this.quotaOf[p][si]) return days
           for (let d = 0; d < this.dim; d++) if (this.canPlace(p, d, s)) days.push(d)
           return days
@@ -387,7 +399,7 @@ class Builder {
     for (let d = 0; d < this.dim; d++) {
       const cell = this.grid[p][d]
       const pref = this.prefAt[p][d]
-      if (this.submitted[p]) {
+      if (this.submitted[p] && !this.people[p].filler) {
         if (pref && cell !== pref) cost += W_LOST_PREF * this.prefWeight[p]
         if (cell && cell !== pref) cost += W_ADDED
       }
@@ -534,7 +546,7 @@ class Builder {
       // Swap same shift between two people to restore a lost preference
       // when the wanted day is already at coverage max (move cannot help).
       for (let p = 0; p < P; p++) {
-        if (this.frozenPerson(p) || !this.submitted[p]) continue
+        if (this.frozenPerson(p) || this.people[p].filler || !this.submitted[p]) continue
         for (let b = 0; b < this.dim; b++) {
           const s = this.prefAt[p][b]
           if (!s || this.grid[p][b] === s || this.frozen[p][b] || this.unavailable[p][b]) continue
@@ -606,7 +618,7 @@ class Builder {
         })
         // Changed = a submitter got a day/shift they did not ask for.
         // Non-submitters asked for nothing, so their cells are not "changed".
-        if (this.submitted[p] && !matches) changedCells++
+        if (this.submitted[p] && !person.filler && !matches) changedCells++
       }
     })
     return { assignments, cost: this.totalCost(), changedCells }

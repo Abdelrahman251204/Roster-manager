@@ -144,7 +144,7 @@ export interface PersonCustomLike {
 export interface BuildPerson {
   id: string; fullName: string; protected?: boolean; excluded?: boolean
   mirrorOf?: string | null; mirrorTolerance?: number
-  pinned?: boolean; custom?: PersonCustomLike | null
+  pinned?: boolean; custom?: PersonCustomLike | null; filler?: boolean
 }
 export interface BuildCell { personId: string; day: number; shift: Shift; department?: string | null }
 export interface BuildConfig extends RoomRulesConfig {

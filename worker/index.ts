@@ -75,7 +75,8 @@ async function migrate(env: Env) {
     await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
   await env.DB.prepare('ALTER TABLE people ADD COLUMN exclude_reason TEXT').run().catch(() => {})
   // Round 4 additive people columns (live-safe; existing rows get defaults).
-  for (const col of ['pinned INTEGER NOT NULL DEFAULT 0', 'custom_json TEXT', 'invite_token TEXT'])
+  for (const col of ['pinned INTEGER NOT NULL DEFAULT 0', 'custom_json TEXT', 'invite_token TEXT',
+    'filler INTEGER NOT NULL DEFAULT 0'])
     await env.DB.prepare(`ALTER TABLE people ADD COLUMN ${col}`).run().catch(() => {})
   await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_people_invite_token ON people(invite_token)')
     .run().catch(() => {})
@@ -112,7 +113,7 @@ const personOut = (p: any): Person => ({
   protected: !!p.protected, mirrorOf: p.mirror_of, mirrorTolerance: p.mirror_tolerance, excluded: !!p.excluded,
   listed: p.listed == null ? true : !!p.listed, excludeReason: p.exclude_reason ?? null,
   reviewStatus: p.review_status ?? 'listed', source: p.source ?? 'owner',
-  pinned: !!p.pinned, custom: parseCustom(p.custom_json), hasInvite: !!p.invite_token,
+  pinned: !!p.pinned, custom: parseCustom(p.custom_json), hasInvite: !!p.invite_token, filler: !!p.filler,
 })
 
 async function projectState(env: Env, projectId: string) {
@@ -235,6 +236,9 @@ function computeIntegrity(state: any) {
   for (const p of people) {
     if (!isActive(p) && !(personCells.get(p.id)?.length)) continue
     if (p.excluded) continue
+    // Filler on the preferences basis: their prefs are not a goal, so a
+    // pref-count vs quota gap is not an issue (assignments basis still is).
+    if (p.filler && basis === 'preferences') continue
     if ((p.custom?.exemptions ?? []).includes('R-22')) continue
     const eff = effectiveQuotas(cfg.quotas, p)
     for (const shift of cfg.shiftTypes) {
@@ -290,7 +294,7 @@ function computeIntegrity(state: any) {
         Object.values(effectiveQuotas(cfg.quotas, p)).some((q) => q > 0))
       issues.push({ severity: 'blocking', type: 'unassigned', personId: p.id,
         message: `${p.fullName} مالوش أي شيفت في الروستر.` })
-    if (isActive(p) && basis === 'preferences' && !submittedIds.has(p.id))
+    if (isActive(p) && !p.filler && basis === 'preferences' && !submittedIds.has(p.id))
       issues.push({ severity: 'warning', type: 'unassigned', personId: p.id,
         message: `${p.fullName} لسه ما سجّلش رغبته.` })
   }
@@ -314,7 +318,8 @@ function computeIntegrity(state: any) {
   const perShift = cfg.shiftTypes.map((shift) => {
     const seen = new Map<string, number>()
     let requested = 0, matched = 0
-    const mine = state.prefs.filter((x: PrefCell) => x.shift === shift && !x.unavailable && submittedIds.has(x.personId))
+    const mine = state.prefs.filter((x: PrefCell) => x.shift === shift && !x.unavailable && submittedIds.has(x.personId)
+      && !people.find((p) => p.id === x.personId)?.filler)
       .sort((a: PrefCell, b: PrefCell) => a.day - b.day)
     for (const x of mine) {
       const person = people.find((p) => p.id === x.personId)
@@ -341,7 +346,7 @@ function computeIntegrity(state: any) {
       requested: reqTotal, matched: matchTotal,
       perPerson: people.filter((p) => !p.excluded).map((p) => {
         const f = fulById.get(p.id)
-        return { personId: p.id, name: p.fullName, pct: f?.pct ?? null,
+        return { personId: p.id, name: p.fullName, pct: f?.pct ?? null, filler: !!p.filler,
           band: f?.band ?? 'none', requested: f?.requested ?? 0, matched: f?.matched ?? 0 }
       }),
       perShift,
@@ -571,16 +576,17 @@ function preferencesCsv(state: any): string {
   const lines = [
     '# رغبات الطلاب — عدّل خلايا الأيام بس وبعدين ارفع الملف تاني (استيراد).',
     `# أكواد الشيفتات: ${codes}. OFF = مش متاح، وخلية فاضية = مفيش رغبة.`,
-    '# ما تغيّرش student_code. أعمدة listed/excluded/pinned/custom_quotas للعرض بس — تعديلها من التطبيق.',
+    '# ما تغيّرش student_code. أعمدة listed/excluded/pinned/filler/custom_quotas للعرض بس — تعديلها من التطبيق.',
+    '# filler=1 يعني «سدّ عجز»: رغباته مش هدف، وبيتوزع آخر واحد يسد عجز التغطية.',
     '# صفوف pinned=1 مقفولة: أي تغيير فيها هيرفض الاستيراد كله.',
     '# الحصص المخصصة (custom_quotas) زي L=14 معناها الطالب ده حصته 14 لونج بدل الحصة العامة.',
-    ['student_code', 'student_name', 'listed', 'excluded', 'pinned', 'custom_quotas', 'submitted_at',
+    ['student_code', 'student_name', 'listed', 'excluded', 'pinned', 'filler', 'custom_quotas', 'submitted_at',
       ...Array.from({ length: dim }, (_, i) => 'day_' + String(i + 1).padStart(2, '0'))].join(','),
   ]
   for (const p of state.people as Person[]) {
     const sub = subByPerson.get(p.id)
     lines.push([
-      p.code, p.fullName, p.listed === false ? 0 : 1, p.excluded ? 1 : 0, p.pinned ? 1 : 0,
+      p.code, p.fullName, p.listed === false ? 0 : 1, p.excluded ? 1 : 0, p.pinned ? 1 : 0, p.filler ? 1 : 0,
       customQuotasLabel(p.custom), sub?.submitted_at ?? '',
       ...Array.from({ length: dim }, (_, i) => prefCellLabel(prefMap.get(`${p.id}|${i + 1}`))),
     ].map(csvEscape).join(','))
@@ -810,12 +816,29 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       return json({ shareToken: token })
     }
     // ---- round 4: pin / custom rules / personal invite (owner+admin) ----
-    if (seg[3] === 'people' && seg[4] && ['pin', 'custom', 'invite'].includes(seg[5] ?? '')) {
+    if (seg[3] === 'people' && seg[4] && ['pin', 'custom', 'invite', 'filler'].includes(seg[5] ?? '')) {
       if (!write) return err('forbidden', 'التثبيت والحصص المخصصة ولينكات الدعوة للمالك وأدمن الغرفة بس.', 403)
       const p = await one(env, 'SELECT * FROM people WHERE id=? AND room_id=?', seg[4], roomId)
       if (!p) return err('not_found', 'الشخص مش موجود.', 404)
+      if (seg[5] === 'filler' && method === 'POST') {
+        if (typeof body.filler !== 'boolean') return err('invalid', 'ابعت filler: true أو false.')
+        // سدّ عجز conflicts with محمي/مثبّت by definition (prefs ignored vs
+        // prefs/assignments frozen) — mutually exclusive, never both.
+        if (body.filler && (p.protected || p.pinned))
+          return err('filler_conflict',
+            `${p.full_name} ${p.pinned ? 'مثبّت' : 'محمي'} — سدّ العجز ما ينفعش مع ${p.pinned ? 'التثبيت' : 'الحماية'}. شيل ${p.pinned ? 'التثبيت' : 'الحماية'} الأول لو عايزه سدّ عجز.`, 409)
+        await run(env, 'UPDATE people SET filler=? WHERE id=?', body.filler ? 1 : 0, p.id)
+        await audit(env, roomId, null, account.email, body.filler ? 'people.filler_on' : 'people.filler_off', p.full_name)
+        return json({ ok: true, personId: p.id, filler: body.filler,
+          message: body.filler
+            ? `${p.full_name} بقى سدّ عجز — رغباته مش هتتحقق، وهيتوزع آخر واحد يسد عجز التغطية (أيام «مش متاح» وحصته زي ما هي).`
+            : `${p.full_name} ما بقاش سدّ عجز — رغباته رجعت هدف عادي في البناء.` })
+      }
       if (seg[5] === 'pin' && method === 'POST') {
         if (typeof body.pinned !== 'boolean') return err('invalid', 'ابعت pinned: true أو false.')
+        if (body.pinned && p.filler)
+          return err('filler_conflict',
+            `${p.full_name} سدّ عجز — التثبيت ما ينفعش معاه. شيل سدّ العجز الأول لو عايز تثبّته.`, 409)
         await run(env, 'UPDATE people SET pinned=? WHERE id=?', body.pinned ? 1 : 0, p.id)
         await audit(env, roomId, null, account.email, body.pinned ? 'people.pin' : 'people.unpin', p.full_name)
         return json({ ok: true, personId: p.id, pinned: body.pinned,
@@ -946,6 +969,9 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
       const fields: string[] = [], binds: unknown[] = []
       const map: Record<string, string> = { fullName: 'full_name', phone: 'phone', mirrorOf: 'mirror_of', mirrorTolerance: 'mirror_tolerance' }
       for (const [k, col] of Object.entries(map)) if (k in body) { fields.push(`${col}=?`); binds.push(body[k]) }
+      if ('protected' in body && body.protected && p.filler)
+        return err('filler_conflict',
+          `${p.full_name} سدّ عجز — الحماية ما تنفعش معاه. شيل سدّ العجز الأول لو عايز تحميه.`, 409)
       if ('protected' in body) { fields.push('protected=?'); binds.push(body.protected ? 1 : 0) }
       if ('excluded' in body) {
         fields.push('excluded=?'); binds.push(body.excluded ? 1 : 0)
@@ -990,10 +1016,10 @@ async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
         id, name, account.id, rand(10).toLowerCase(), 'open', room.config_json, 'open', now())
       const srcPeople = await all(env, 'SELECT * FROM people WHERE room_id=? ORDER BY code', roomId)
       for (const sp of srcPeople)
-        await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,protected,mirror_tolerance,excluded,listed,review_status,source,pinned,custom_json,created_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, uid(), id, sp.code, sp.full_name, sp.phone, sp.protected,
+        await run(env, `INSERT INTO people (id,room_id,code,full_name,phone,protected,mirror_tolerance,excluded,listed,review_status,source,pinned,custom_json,filler,created_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, uid(), id, sp.code, sp.full_name, sp.phone, sp.protected,
           sp.mirror_tolerance, sp.excluded, sp.listed ?? 1, sp.review_status ?? 'listed', sp.source ?? 'owner',
-          sp.pinned ?? 0, sp.custom_json ?? null, now())
+          sp.pinned ?? 0, sp.custom_json ?? null, sp.filler ?? 0, now())
       await audit(env, id, null, account.email, 'room.duplicate', room.name, { people: srcPeople.length })
       return json({ id, people: srcPeople.length })
     }
@@ -1172,7 +1198,7 @@ async function handleRound4Project(req: Request, env: Env, state: any, role: str
     }
     if (headerIdx < 0) return err('bad_csv', 'ما لقيناش سطر العناوين في الملف.')
     const col = (name: string) => header.indexOf(name)
-    const codeCol = col('student_code'), nameCol = col('student_name'), customCol = col('custom_quotas')
+    const codeCol = col('student_code'), nameCol = col('student_name'), customCol = col('custom_quotas'), fillerCol = col('filler')
     if (codeCol < 0 && nameCol < 0)
       return err('bad_csv', 'الملف لازم فيه عمود student_code (أو student_name).')
     const dayCols = new Map<number, number>()
@@ -1213,6 +1239,15 @@ async function handleRound4Project(req: Request, env: Env, state: any, role: str
         continue
       }
       seenPeople.add(person.id)
+      if (fillerCol >= 0) {
+        const cell = (row[fillerCol] ?? '').trim()
+        const want = person.filler ? '1' : '0'
+        if (cell !== '' && cell !== want) {
+          errors.push({ row: rowNo, code: person.code,
+            message: `filler (سدّ عجز) عند ${person.fullName} اتغيّرت في الملف — دي بتتعدّل من التطبيق بس، رجّعها ${want}.` })
+          continue
+        }
+      }
       if (customCol >= 0) {
         const cell = (row[customCol] ?? '').trim().replace(/\s+/g, '')
         const currentLabel = customQuotasLabel(person.custom).replace(/\s+/g, '')

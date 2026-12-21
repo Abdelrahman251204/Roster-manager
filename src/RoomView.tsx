@@ -411,7 +411,7 @@ function Analytics({ state, data }: any) {
             const p = state.people.find((x: Person) => x.id === f.personId)
             return <tr key={f.personId}><td>{p?.fullName}
                 {p?.reviewStatus === 'pending' && <> <UnlistedBadge /></>}</td><td>{f.requested}</td><td>{f.matched}</td>
-              <td className={'band-' + f.band}>{f.pct != null ? f.pct + '%' : 'ما سجّلش'}</td>
+              <td className={'band-' + f.band}>{p?.filler ? 'سدّ عجز' : f.pct != null ? f.pct + '%' : 'ما سجّلش'}</td>
               <td style={{ minWidth: 120 }}><div className="bar"><i className={f.band} style={{ width: (f.pct ?? 0) + '%' }} /></div></td></tr>
           })}</tbody></table>
       </div>
@@ -423,6 +423,7 @@ function Analytics({ state, data }: any) {
 /** Badges + one-line summary for pin/custom/invite state on a person. */
 export const PinnedBadge = () => <span className="badge pin"><Icon name="pin" size={13} /> مثبّت</span>
 export const CustomBadge = () => <span className="badge custom"><Icon name="sliders" size={13} /> قواعد خاصة</span>
+export const FillerBadge = () => <span className="badge filler">سدّ عجز</span>
 function customSummary(p: any, cfg: any) {
   const c = normalizeCustom(p.custom)
   if (!c) return ''
@@ -548,6 +549,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
         : filter === 'pending' ? p.reviewStatus === 'pending'
           : filter === 'rejected' ? p.reviewStatus === 'rejected'
             : filter === 'pinned' ? !!(p as any).pinned
+              : filter === 'filler' ? !!(p as any).filler
               : filter === 'custom' ? !!normalizeCustom((p as any).custom)
                 : p.excluded) &&
     (!q.trim() || p.fullName.includes(q.trim()) || (p.phone ?? '').includes(q.trim()))),
@@ -568,6 +570,12 @@ function People({ data, state, roomId, write, owner, act }: any) {
           <button className="btn small secondary" onClick={exportCsv}>
             <Icon name="download" size={16} /> صدّر القائمة CSV</button>
         </div>
+        <p className="small" style={{ margin: '0 0 10px' }}>
+          <b>محمي:</b> رغبته بتتوزع زي ما كتبها بالظبط والبناء بيظبط الباقيين حواليه.{' '}
+          <b>مثبّت:</b> أيامه الحالية في الروستر ما بتتغيّرش لا في البناء ولا يدويًا.{' '}
+          <b>مستبعد:</b> برّه العدد والتغطية والبناء وما يقدرش يسجّل، وبياناته محفوظة ويرجع أي وقت — ده مش حذف.{' '}
+          <b>سدّ عجز:</b> رغباته مش هتتحقق، وبيتوزع آخر واحد يسد عجز التغطية — أيام «مش متاح» وحصته محترمة، ونسبته مش بتتحسب.
+        </p>
         <div className="toolbar">
           <div className="search">
             <Icon name="search" size={20} />
@@ -580,6 +588,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
             <option value="pending">مش في القائمة ({pendingCount})</option>
             <option value="rejected">مرفوض</option>
             <option value="pinned">مثبّت</option>
+            <option value="filler">سدّ عجز</option>
             <option value="custom">قواعد خاصة</option>
             <option value="excluded">مستبعد</option>
           </select>
@@ -604,6 +613,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
                       {p.reviewStatus === 'rejected' && <span className="badge bad">مرفوض</span>}
                       {p.protected && <span className="badge grey">محمي</span>}
                       {(p as any).pinned && <PinnedBadge />}
+                      {(p as any).filler && <FillerBadge />}
                       {normalizeCustom((p as any).custom) && <CustomBadge />}
                       {(p as any).hasInvite && <span className="badge grey"><Icon name="link" size={13} /> لينك خاص شغال</span>}
                       {p.excluded && p.reviewStatus !== 'rejected' && <span className="badge grey">مستبعد</span>}
@@ -651,6 +661,18 @@ function People({ data, state, roomId, write, owner, act }: any) {
                         } catch { /* toast shown */ } finally { setBusyId('') }
                       }}>
                       <Icon name="pin" size={16} /> {(p as any).pinned ? 'مثبّت — فك التثبيت' : 'ثبّت'}</button>
+                    <button className={'btn small ' + ((p as any).filler ? '' : 'secondary')}
+                      disabled={busyId === p.id} aria-pressed={!!(p as any).filler}
+                      title="سدّ عجز: رغباته مش هتتحقق، وهيتوزع آخر واحد يسد عجز التغطية"
+                      onClick={async () => {
+                        setBusyId(p.id)
+                        try {
+                          await act(() => api(`/api/rooms/${roomId}/people/${p.id}/filler`,
+                            { body: { filler: !(p as any).filler } }),
+                            (p as any).filler ? `${p.fullName} ما بقاش سدّ عجز.` : `${p.fullName} بقى سدّ عجز — رغباته مش هتتحقق وهيتوزع آخر واحد يسد العجز.`)
+                        } catch { /* toast shown */ } finally { setBusyId('') }
+                      }}>
+                      {(p as any).filler ? 'سدّ عجز — شيله' : 'سدّ عجز'}</button>
                     <button className="btn small secondary" onClick={() => setCustomTarget(p)}>
                       <Icon name="sliders" size={16} /> قواعد خاصة</button>
                     <button className="btn small secondary" disabled={busyId === p.id}
@@ -725,8 +747,7 @@ function People({ data, state, roomId, write, owner, act }: any) {
         {filtered.length > visible.length &&
           <button className="btn secondary big" onClick={() => setShowAll(true)}>
             ورّيني الكل ({filtered.length})</button>}
-        <p className="small">المثبّت: أيامه ما بتتغيّرش لا في البناء ولا يدويًا. القواعد الخاصة: حصص/استثناءات للطالب ده بس.
-          المحمي: البناء ما يغيّرش رغبته أبدًا. المستبعد: ما يرجعش للروستر تلقائيًا.
+        <p className="small">القواعد الخاصة: حصص/استثناءات للطالب ده بس.
           أرقام الموبايل ما بتطلعش في أي ملف بيتنشر.</p>
       </div>
       {owner && people.length === 0 && seeds.length > 0 && <div className="card">
@@ -916,11 +937,12 @@ const Grid = memo(function Grid({ state, cells, onCell, showUnavail, lockPinned 
               {p.reviewStatus === 'pending' && <> <UnlistedBadge /></>}
               {p.protected && <span className="badge grey">محمي</span>}
               {pinned && <PinnedBadge />}
+              {(p as any).filler && <FillerBadge />}
               {normalizeCustom((p as any).custom) && <CustomBadge />}</td>
             {days.map((d) => {
               const c = map.get(`${p.id}|${d}`)
               const pref = prefMap.get(`${p.id}|${d}`)
-              const changed = c?.shift && pref?.shift !== c.shift && submitted.has(p.id)
+              const changed = c?.shift && pref?.shift !== c.shift && submitted.has(p.id) && !(p as any).filler
               return <td key={d}>
                 <button disabled={locked}
                   className={'cellbtn' + (changed ? ' changed' : '') + (showUnavail && pref?.unavailable ? ' unavail' : '')
@@ -935,7 +957,7 @@ const Grid = memo(function Grid({ state, cells, onCell, showUnavail, lockPinned 
             })}
             {state.cfg.shiftTypes.map((sh: string) =>
               <td key={sh}>{counts.get(`${p.id}|${sh}`) ?? 0}</td>)}
-            <td className={'band-' + (f?.band ?? 'white')}>{f?.pct != null ? Math.round(f.pct) : 'ما سجّلش'}</td>
+            <td className={'band-' + (f?.band ?? 'white')}>{(p as any).filler ? 'سدّ عجز' : f?.pct != null ? Math.round(f.pct) : 'ما سجّلش'}</td>
           </tr>
         })}
       </tbody></table></div>
@@ -1031,7 +1053,7 @@ function Prefs({ state, roomId, write, act }: any) {
           <li>عدّل الملف بنفسك في Excel، أو ادّيه لأي ذكاء اصطناعي وقوله يحسّن توزيع الرغبات
             عشان نسبة التحقيق تعلى، وبعدين خد الملف المعدّل واستورده من «استيراد CSV».</li>
           <li><b>ما تغيّرش عمود <code dir="ltr">student_code</code> أبدًا</b> — هو اللي بيربط كل سطر بصاحبه.
-            وما تضيفش أو تحذفش أعمدة الأيام. أعمدة <code dir="ltr">listed/excluded/pinned/custom_quotas</code>
+            وما تضيفش أو تحذفش أعمدة الأيام. أعمدة <code dir="ltr">listed/excluded/pinned/filler/custom_quotas</code>
             للعرض بس — تعديلها من التطبيق، وصفوف المثبّتين (<code dir="ltr">pinned=1</code>) مقفولة:
             أي تغيير فيها بيرفض الاستيراد كله.</li>
           <li>قيمة كل يوم واحدة من: {state.cfg.shiftTypes.map((sh: string) =>
@@ -1276,7 +1298,7 @@ const IntegrityPanel = memo(function IntegrityPanel(
                 const band = r.band ?? bandOf(r.pct ?? null, state.cfg.bands)
                 return <tr key={r.personId ?? r.code ?? i}>
                   <td>{nameOf(r)}</td><td>{r.requested ?? '—'}</td><td>{r.matched ?? '—'}</td>
-                  <td className={'band-' + band}>{r.pct != null ? r.pct + '%' : 'ما سجّلش'}</td>
+                  <td className={'band-' + band}>{r.filler ? 'سدّ عجز' : r.pct != null ? r.pct + '%' : 'ما سجّلش'}</td>
                   <td style={{ minWidth: 110 }}><div className="bar">
                     <i className={band} style={{ width: Math.min(100, r.pct ?? 0) + '%' }} /></div></td>
                 </tr>

@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS people (
   source TEXT NOT NULL DEFAULT 'owner',      -- owner|self
   merged_into TEXT,
   pinned INTEGER NOT NULL DEFAULT 0,         -- round 4: assignments never change
+  filler INTEGER NOT NULL DEFAULT 0,         -- سدّ عجز: prefs ignored, fills coverage deficits last
   custom_json TEXT,                          -- {quotas,exemptions,reason} per person
   invite_token TEXT,                         -- personal invite link token (unique)
   created_at TEXT NOT NULL,

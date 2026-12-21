@@ -211,6 +211,7 @@ export interface Person {
   protected?: boolean; mirrorOf?: string | null; mirrorTolerance?: number; excluded?: boolean
   listed?: boolean; reviewStatus?: string; source?: string; excludeReason?: string | null
   pinned?: boolean; custom?: PersonCustom | null; hasInvite?: boolean
+  filler?: boolean // «سدّ عجز»: prefs not a goal; assigned last to fill coverage deficits
 }
 /** Parse stored custom_json (string) or an incoming object; null if empty/invalid. */
 export function parseCustom(input: unknown): PersonCustom | null {
@@ -287,6 +288,10 @@ export function fulfilment(people: Person[], prefs: PrefCell[], assignments: Ass
   const aMap = new Map(assignments.map((a) => [`${a.personId}|${a.day}`, a.shift]))
   return people.map((p) => {
     const mine = prefs.filter((x) => x.personId === p.id && x.shift && !x.unavailable)
+    // Filler («سدّ عجز»): preferences are deliberately not pursued, so no
+    // fulfilment % at all (neutral, excluded from every overall average).
+    if (p.filler)
+      return { personId: p.id, requested: mine.length, matched: 0, pct: null, band: 'none' as const }
     if (!submittedIds.has(p.id) || mine.length === 0)
       return { personId: p.id, requested: mine.length, matched: 0, pct: null, band: 'none' as const }
     // Custom-quota aware: preferences beyond the person's effective quota for
